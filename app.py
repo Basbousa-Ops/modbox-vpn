@@ -103,7 +103,7 @@ def _acquire_single_instance() -> tuple[bool, int | None, int | None]:
     if os.name != "nt":
         return True, None, None
     try:
-        k32 = ctypes.windll.kernel32
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
         k32.CreateMutexW.restype = ctypes.c_void_p
         k32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_bool, ctypes.c_wchar_p]
@@ -114,7 +114,8 @@ def _acquire_single_instance() -> tuple[bool, int | None, int | None]:
         k32.CloseHandle.restype = ctypes.c_bool
 
         mutex_h = k32.CreateMutexW(None, False, SINGLE_INSTANCE_MUTEX)
-        already = k32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
+        err = ctypes.get_last_error()
+        already = err in (183, 5)  # ERROR_ALREADY_EXISTS or ERROR_ACCESS_DENIED (elevated instance)
         event_h = k32.CreateEventW(None, False, False, ACTIVATE_EVENT_NAME)
         if already:
             if event_h:

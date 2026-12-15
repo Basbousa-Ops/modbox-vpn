@@ -2663,7 +2663,11 @@ async function importTextAndSelect(text) {
 
 /* ---------------- Event Binding & Poll Loop ---------------- */
 
+let eventsBound = false;
+
 function bindEvents() {
+  if (eventsBound) return;
+  eventsBound = true;
   document.getElementById("btn-power")?.addEventListener("click", (ev) =>
     withBusy(ev.currentTarget, async () => {
       if (state.standalone || !api()) {
@@ -3497,12 +3501,29 @@ function startPolling() {
 }
 
 let appInitialized = false;
+let backendInitialized = false;
+
+function resetRenderSigs() {
+  state.lastSidebarSig = null;
+  state.lastHeroSig = null;
+  state.lastPillsSig = null;
+  state.lastStatsSig = null;
+  state.lastProfilesSig = null;
+  state.lastTrafficSig = null;
+  state.lastLimiterSig = null;
+  state.lastLanSig = null;
+}
 
 async function init() {
-  if (appInitialized) return;
+  if (backendInitialized) return;
   if (!api() || typeof api().bootstrap !== "function") return;
+  const upgradingFromStandalone = state.standalone;
+  backendInitialized = true;
   appInitialized = true;
   state.standalone = false;
+  if (upgradingFromStandalone) {
+    resetRenderSigs();
+  }
 
   bindEvents();
   try {
@@ -3543,6 +3564,9 @@ async function init() {
     renderToolSubTabs();
     renderSettingsSubTabs();
     renderDashboard();
+    if (upgradingFromStandalone) {
+      renderConfigsView();
+    }
     populateSplitTargetSelects();
     startPolling();
   } catch (err) {
@@ -3555,7 +3579,7 @@ async function init() {
 }
 
 function initStandaloneFallback() {
-  if (appInitialized) return;
+  if (backendInitialized || appInitialized) return;
   if (api() && typeof api().bootstrap === "function") {
     init();
     return;
@@ -3592,11 +3616,12 @@ function bootWhenReady() {
   if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.bootstrap === "function") {
     init();
   } else {
-    const fallbackTimer = setTimeout(initStandaloneFallback, 180);
+    const isWebView2 = !!(window.chrome && window.chrome.webview);
+    const fallbackTimer = isWebView2 ? null : setTimeout(initStandaloneFallback, 2500);
     window.addEventListener(
       "pywebviewready",
       () => {
-        clearTimeout(fallbackTimer);
+        if (fallbackTimer !== null) clearTimeout(fallbackTimer);
         init();
       },
       { once: true }
