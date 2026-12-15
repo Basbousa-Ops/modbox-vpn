@@ -1,0 +1,35 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build & distribution artifacts
+build/
+dist/
+*.spec
+*.exe
+*.zip
+*.msi
+*.dll
+
+# Local runtime data, logs & secrets
+data/
+*.log
+*.key
+*.pem
+*.pfx
+*.p12
+.env
+.env.*
+local.properties
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

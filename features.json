@@ -1,0 +1,117 @@
+{
+  "app_name": "ModBox VPN",
+  "version": "1.3.0",
+  "description": "Clean-room sing-box VPN client with built-in features and in-app self-updater.",
+  "modules": [
+    {
+      "id": "configs",
+      "name": "Servers & Configs",
+      "description": "Import any vless/vmess/trojan/ss/hysteria2/tuic/wireguard link, subscription URL, manual config, or raw sing-box JSON, plus latency ping.",
+      "module_path": "modules.configs",
+      "class_name": "ConfigsModule",
+      "tab_id": "tab-configs",
+      "icon": "server",
+      "core_required": true,
+      "enabled": true
+    },
+    {
+      "id": "split_tunnel",
+      "name": "Split Tunneling",
+      "description": "Exclude, force-proxy, block, or route Apps (process_name) AND Websites/Domains/IPs/Rule-Sets to another saved server config.",
+      "module_path": "modules.split_tunnel",
+      "class_name": "SplitTunnelModule",
+      "tab_id": "tab-split",
+      "icon": "split",
+      "core_required": false,
+      "enabled": true
+    },
+    {
+      "id": "traffic_stats",
+      "name": "Traffic & App Usage",
+      "description": "Live speed charts, per-app VPN vs Direct usage breakdown, active connections monitor, and Data Quota Cap with auto-disconnect.",
+      "module_path": "modules.traffic_stats",
+      "class_name": "TrafficStatsModule",
+      "tab_id": "tab-traffic",
+      "icon": "activity",
+      "core_required": false,
+      "enabled": true
+    },
+    {
+      "id": "bandwidth_limiter",
+      "name": "Bandwidth Limiter",
+      "description": "Per-app upload/download speed throttling (Mbps or MB/s) via a local token-bucket SOCKS5 relay compatible with every proxy protocol.",
+      "module_path": "modules.bandwidth_limiter",
+      "class_name": "BandwidthLimiterModule",
+      "tab_id": "tab-limiter",
+      "icon": "gauge",
+      "core_required": false,
+      "enabled": true
+    },
+    {
+      "id": "lan_proxy",
+      "name": "LAN Proxy Sharing",
+      "description": "Share your VPN tunnel with phones, consoles, and other PCs on your local network via a local HTTP/SOCKS5 gateway.",
+      "module_path": "modules.lan_proxy",
+      "class_name": "LanProxyModule",
+      "tab_id": "tab-lan",
+      "icon": "share",
+      "core_required": false,
+      "enabled": true
+    },
+    {
+      "id": "kill_switch",
+      "name": "Kill Switch",
+      "description": "Crash-safe dynamic Windows Filtering Platform (WFP) firewall that blocks outbound leaks outside the VPN tunnel.",
+      "module_path": "modules.kill_switch",
+      "class_name": "KillSwitchModule",
+      "tab_id": "tab-killswitch",
+      "icon": "shield",
+      "core_required": false,
+      "enabled": true
+    },
+    {
+      "id": "live_logs",
+      "name": "Live Logs",
+      "description": "Real-time sing-box & module logs with category filters (All, DNS, TUN, Proxy, LAN, Errors), search, and export.",
+      "module_path": "modules.live_logs",
+      "class_name": "LiveLogsModule",
+      "tab_id": "tab-logs",
+      "icon": "terminal",
+      "core_required": false,
+      "enabled": true
+    },
+    {
+      "id": "ai_assistant",
+      "name": "AI Assistant",
+      "description": "Full-access AI chat assistant with custom OpenAI/Anthropic/Gemini/Ollama endpoints to inspect and manage configs, split tunneling, engine settings, and logs.",
+      "module_path": "modules.ai_assistant",
+      "class_name": "AiAssistantModule",
+      "tab_id": "tab-ai",
+      "icon": "sparkles",
+      "core_required": false,
+      "enabled": true
+    },
+    {
+      "id": "windows_integration",
+      "name": "Windows Integration",
+      "description": "System tray icon, minimize-to-tray on close, Windows Task Scheduler auto-start, auto-connect on launch, and sleep prevention.",
+      "module_path": "modules.windows_integration",
+      "class_name": "WindowsIntegrationModule",
+      "tab_id": null,
+      "icon": "monitor",
+      "core_required": false,
+      "enabled": true
+    },
+    {
+      "id": "updater",
+      "name": "Auto-Updater",
+      "description": "Automatic and on-demand updates for sing-box core, Wintun driver, cached .srs rule-sets, and optional app releases.",
+      "module_path": "modules.updater",
+      "class_name": "UpdaterModule",
+      "tab_id": null,
+      "icon": "refresh",
+      "core_required": false,
+      "enabled": true
+    }
+  ]
+}

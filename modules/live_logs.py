@@ -1,0 +1,110 @@
+"""Live Logs module: real-time categorized ring buffer for sing-box & module events."""
+
+from __future__ import annotations
+
+import collections
+import re
+import threading
+import time
+from datetime import datetime
+from typing import Any
+
+from modules.base import BaseModule
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def classify_log(source: str, message: str) -> str:
+    src = (source or "").upper()
+    low = (message or "").lower()
+    if src == "ERROR" or " error " in f" {low} " or "fatal" in low or "failed" in low:
+        return "Errors"
+    if src == "LAN":
+        return "LAN"
+    if src == "LIMITER":
+        return "Limiter"
+    if src == "KILLSWITCH":
+        return "KillSwitch"
+    if "dns:" in low or "dns/" in low or "hijack-dns" in low or "exchange" in low:
+        return "DNS"
+    if "tun:" in low or "inbound/tun" in low or "wintun" in low:
+        return "TUN"
+    if "outbound/vless" in low or "outbound/vmess" in low or "outbound/trojan" in low or "proxy-out" in low or "outbound/" in low:
+        return "Proxy"
+    return "System"
+
+
+class LiveLogsModule(BaseModule):
+    """Captures core & module logs into a searchable, filterable ring buffer."""
+
+    module_id = "live_logs"
+    display_name = "Live Logs"
+
+    def __init__(self, ctx, manifest_entry):
+        super().__init__(ctx, manifest_entry)
+        self._lock = threading.RLock()
+        self._buffer: collections.deque[dict[str, Any]] = collections.deque(maxlen=300)
+        self._seq = 0
+
+    def on_start(self) -> None:
+        self.ctx.add_log_listener(self._on_log)
+        self._on_log("SYSTEM", "Live Logs module initialized.")
+
+    def _on_log(self, source: str, message: str) -> None:
+        clean = ANSI_RE.sub("", str(message or "")).strip()
+        if not clean:
+            return
+        cat = classify_log(source, clean)
+        with self._lock:
+            self._seq += 1
+            self._buffer.append(
+                {
+                    "id": self._seq,
+                    "ts": datetime.now().strftime("%H:%M:%S"),
+                    "epoch": time.time(),
+                    "source": source,
+                    "category": cat,
+                    "message": clean,
+                }
+            )
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {"enabled": True, "entries": len(self._buffer), "last_id": self._seq}
+
+    def get_logs(self, category: str = "All", search: str = "", since_id: int = 0, limit: int = 300) -> dict[str, Any]:
+        cat = (category or "All").strip()
+        q = (search or "").strip().lower()
+        since_val = int(since_id or 0)
+        with self._lock:
+            last_id = self._seq
+            if since_val >= last_id:
+                return {"ok": True, "entries": [], "last_id": last_id}
+            items = [e for e in self._buffer if e["id"] > since_val]
+        if cat and cat != "All":
+            items = [e for e in items if e["category"].lower() == cat.lower()]
+        if q:
+            items = [e for e in items if q in e["message"].lower() or q in e["source"].lower()]
+        if limit and len(items) > limit:
+            items = items[-limit:]
+        return {"ok": True, "entries": items, "last_id": last_id}
+
+    def clear_logs(self) -> dict[str, Any]:
+        with self._lock:
+            self._buffer.clear()
+        return {"ok": True}
+
+    def export_logs(self) -> dict[str, Any]:
+        out_path = self.ctx.data_dir / f"modbox_logs_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+        with self._lock:
+            lines = [f"[{e['ts']}] [{e['category']}] [{e['source']}] {e['message']}" for e in self._buffer]
+        out_path.write_text("\n".join(lines), encoding="utf-8")
+        return {"ok": True, "path": str(out_path), "lines": len(lines)}
+
+    def get_api(self) -> dict[str, Any]:
+        return {
+            "logs_get": self.get_logs,
+            "logs_clear": self.clear_logs,
+            "logs_export": self.export_logs,
+        }

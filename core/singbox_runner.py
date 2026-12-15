@@ -1,0 +1,1325 @@
+"""sing-box subprocess runner: pipes config via stdin, tracks runtime, streams logs."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from core.config_builder import (
+    build_singbox_config,
+    extract_all_needed_profile_ids,
+    extract_profile_endpoints,
+    extract_referenced_split_profile_ids,
+    resolve_server_ipv4s,
+    resolve_server_ipv6s,
+)
+from core.masque_relay import MASQUE_DIRECT_HOSTS, MasqueRelay, find_usque_binary
+from core.ssh_payload_relay import SshPayloadRelay
+from core.win_job import assign_process_to_job
+
+if TYPE_CHECKING:
+    from core.registry import AppContext
+
+
+CREATE_NO_WINDOW = 0x08000000
+CREATE_NEW_CONSOLE = 0x00000010
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text or "").strip()
+
+
+def _graceful_stop_process(proc: subprocess.Popen[bytes], timeout: float = 3.5) -> None:
+    """Stop sing-box cleanly so Wintun closes its TUN adapter without leaving stale handles.
+
+    On Windows, TerminateProcess skips Go's shutdown handler and can leave the Wintun
+    adapter stuck for ~15s on rapid reconnect. Sending CTRL_BREAK_EVENT to the hidden
+    console via a tiny isolated helper lets sing-box close Wintun cleanly in <1s.
+    """
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable, "--ctrl-break", str(int(proc.pid))]
+            else:
+                helper = (
+                    "import ctypes; k=ctypes.windll.kernel32; "
+                    f"k.FreeConsole(); k.AttachConsole({int(proc.pid)}) and k.GenerateConsoleCtrlEvent(1, 0)"
+                )
+                cmd = [sys.executable, "-c", helper]
+            subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+                timeout=2.0,
+            )
+            proc.wait(timeout=timeout)
+            return
+        except Exception:
+            pass
+    try:
+        proc.terminate()
+        proc.wait(timeout=3.0)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+
+def is_port_free(port: int, host: str = "127.0.0.1") -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if os.name == "nt":
+            # SO_REUSEADDR on Windows allows binding ports already in use; use exclusive bind.
+            so_exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", -5)
+            try:
+                s.setsockopt(socket.SOL_SOCKET, so_exclusive, 1)
+            except OSError:
+                pass
+        else:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind((host, port))
+            return True
+        except OSError:
+            return False
+
+
+def pick_free_port(preferred: int, host: str = "127.0.0.1") -> int:
+    if preferred and is_port_free(preferred, host):
+        return preferred
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return int(s.getsockname()[1])
+
+
+class SingboxRunner:
+    """Manages official sing-box process lifecycle via `sing-box run -c stdin`."""
+
+    _serializable = False
+
+    def __init__(self, ctx: "AppContext"):
+        self.ctx = ctx
+        self._lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._reader_thread: threading.Thread | None = None
+        self._watcher_thread: threading.Thread | None = None
+        self._connected_at: float | None = None
+        self._active_profile: dict[str, Any] | None = None
+        self._runtime: dict[str, Any] = {}
+        self._last_config: dict[str, Any] | None = None
+        self._last_error: str | None = None
+        self._stopping = False
+        self._connecting = False
+        self._cached_core_version: tuple[str, str] | None = None
+        self._cached_core_path: tuple[str, Path | None] | None = None
+        self._last_resolved_ips: dict[str, list[str]] = {}
+        self._ssh_relay: SshPayloadRelay | None = None
+        self._extra_ssh_relays: list[SshPayloadRelay] = []
+        self._masque_relay: MasqueRelay | None = None
+        self._extra_masque_relays: list[MasqueRelay] = []
+        self._mdns_routes: list[tuple[str, int]] = []
+        self._session_marker_path = self.ctx.data_dir / "active_session.json"
+
+    def find_core_binary(self) -> Path | None:
+        settings = self.ctx.settings_store.load()
+        custom = (settings.get("engine", {}).get("core_path") or "").strip()
+        cached = self._cached_core_path
+        if cached is not None and cached[0] == custom:
+            cp = cached[1]
+            if cp is None or (cp.exists() and cp.is_file()):
+                return cp
+        candidates = []
+        if custom:
+            candidates.append(Path(custom))
+        candidates.extend(
+            [
+                self.ctx.data_dir / "bin" / "sing-box.exe",
+                self.ctx.base_dir / "bin" / "sing-box.exe",
+                self.ctx.base_dir / "sing-box.exe",
+            ]
+        )
+        for p in candidates:
+            if p.exists() and p.is_file():
+                self._cached_core_path = (custom, p)
+                return p
+        self._cached_core_path = (custom, None)
+        return None
+
+    def invalidate_core_version_cache(self) -> None:
+        with self._lock:
+            self._cached_core_version = None
+            self._cached_core_path = None
+
+    def get_core_version(self) -> str:
+        core = self.find_core_binary()
+        if not core:
+            return "not found"
+        core_key = str(core)
+        with self._lock:
+            if self._cached_core_version and self._cached_core_version[0] == core_key:
+                return self._cached_core_version[1]
+        try:
+            res = subprocess.run(
+                [core_key, "version"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            first_line = (res.stdout or res.stderr or "").strip().splitlines()
+            ver = first_line[0] if first_line else "unknown"
+            if res.returncode == 0 and first_line:
+                with self._lock:
+                    self._cached_core_version = (core_key, ver)
+            return ver
+        except Exception as exc:
+            return f"error: {exc}"
+
+    def validate_config(self, config: dict[str, Any]) -> tuple[bool, str]:
+        """Run `sing-box check -c <tmp>` to verify config schema against the actual binary."""
+        core = self.find_core_binary()
+        if not core:
+            return False, "sing-box.exe binary not found in bin/."
+        fd, tmp_path = tempfile.mkstemp(prefix="modbox_check_", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(config, f, indent=2)
+            res = subprocess.run(
+                [str(core), "check", "-c", tmp_path],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            output = (res.stdout + "\n" + res.stderr).strip()
+            return res.returncode == 0, output
+        except Exception as exc:
+            return False, str(exc)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    @property
+    def is_running(self) -> bool:
+        with self._state_lock:
+            proc = self._proc
+            return proc is not None and proc.poll() is None
+
+    def get_status(self) -> dict[str, Any]:
+        with self._state_lock:
+            proc = self._proc
+            running = proc is not None and proc.poll() is None
+            uptime = int(time.time() - self._connected_at) if (running and self._connected_at) else 0
+            core_path = self.find_core_binary()
+            return {
+                "connected": running,
+                "connecting": bool(self._connecting),
+                "uptime_sec": uptime,
+                "pid": self._proc.pid if running and self._proc else None,
+                "active_profile": (
+                    {
+                        "id": self._active_profile.get("id"),
+                        "name": self._active_profile.get("name"),
+                        "protocol": self._active_profile.get("protocol"),
+                        "server": self._active_profile.get("server"),
+                        "port": self._active_profile.get("port"),
+                    }
+                    if self._active_profile
+                    else None
+                ),
+                "runtime": dict(self._runtime) if running else {},
+                "core_path": str(core_path) if core_path else None,
+                "last_error": self._last_error,
+            }
+
+    def get_last_config(self, redact: bool = True) -> dict[str, Any] | None:
+        if not self._last_config:
+            return None
+        cfg = json.loads(json.dumps(self._last_config))
+        if redact:
+            for ob in cfg.get("outbounds", []):
+                for key in ("uuid", "password", "private_key", "private_key_passphrase"):
+                    if key in ob:
+                        ob[key] = "***REDACTED***"
+                obfs = ob.get("obfs")
+                if isinstance(obfs, dict) and "password" in obfs:
+                    obfs["password"] = "***REDACTED***"
+                tls = ob.get("tls") or {}
+                reality = tls.get("reality") or {}
+                if "public_key" in reality:
+                    reality["public_key"] = "***REDACTED***"
+                if "short_id" in reality:
+                    reality["short_id"] = "***REDACTED***"
+            for ep in cfg.get("endpoints", []):
+                if "private_key" in ep:
+                    ep["private_key"] = "***REDACTED***"
+                for peer in ep.get("peers") or []:
+                    if isinstance(peer, dict) and "pre_shared_key" in peer:
+                        peer["pre_shared_key"] = "***REDACTED***"
+            clash = (cfg.get("experimental") or {}).get("clash_api") or {}
+            if "secret" in clash:
+                clash["secret"] = "***REDACTED***"
+        return cfg
+
+    def _spawn_core(self, core: Path, payload: bytes) -> subprocess.Popen[bytes]:
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "cwd": str(core.parent),
+        }
+        if os.name == "nt":
+            # Use a hidden console so CTRL_BREAK_EVENT can trigger clean Wintun shutdown
+            # without ever flashing a console window on screen.
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0
+            kwargs["startupinfo"] = si
+            kwargs["creationflags"] = CREATE_NEW_CONSOLE
+        proc = subprocess.Popen([str(core), "run", "-c", "stdin"], **kwargs)
+        assign_process_to_job(proc)
+        assert proc.stdin is not None
+        proc.stdin.write(payload)
+        proc.stdin.close()
+        return proc
+
+    def _extract_startup_error(self, lines: list[str], rc: int | None) -> str:
+        cleaned = [_strip_ansi(ln) for ln in lines if ln]
+        for ln in reversed(cleaned):
+            upper = ln.upper()
+            if "FATAL" in upper or "ERROR" in upper:
+                return ln
+        if rc is not None:
+            return (
+                f"sing-box exited (code {rc}). "
+                "If TUN mode is enabled, make sure ModBox VPN is running as Administrator "
+                "and no other TUN VPN (like House VPN) is holding the same subnet."
+            )
+        return "sing-box did not become ready in time (Clash API unreachable)."
+
+    def _start_ssh_payload_relay_for_profile(
+        self, prof: dict[str, Any]
+    ) -> tuple[SshPayloadRelay, int, list[str]] | None:
+        """Start a local SshPayloadRelay if `prof` uses SSH payload mode; otherwise return None."""
+        ob_dict = prof.get("outbound") or {}
+        proxy_meta = ob_dict.get("_proxy") if isinstance(ob_dict, dict) else None
+        if not (
+            isinstance(ob_dict, dict)
+            and ob_dict.get("type") == "ssh"
+            and isinstance(proxy_meta, dict)
+            and str(proxy_meta.get("mode") or "").strip().lower() == "payload"
+        ):
+            return None
+        p_host = str(proxy_meta.get("host") or ob_dict.get("server") or "").strip()
+        p_port = int(
+            proxy_meta.get("port")
+            or ob_dict.get("server_port")
+            or (443 if proxy_meta.get("tls") else 80)
+        )
+        t_host = str(ob_dict.get("server") or p_host).strip()
+        t_port = int(ob_dict.get("server_port") or 22)
+        relay_ips = resolve_server_ipv4s(p_host) or list(self._last_resolved_ips.get(p_host, []))
+        relay = SshPayloadRelay(
+            proxy_host=p_host,
+            proxy_port=p_port,
+            target_host=t_host,
+            target_port=t_port,
+            payload=str(proxy_meta.get("payload") or ""),
+            use_tls=bool(proxy_meta.get("tls", False)),
+            sni=str(proxy_meta.get("sni") or ""),
+            allow_insecure=bool(proxy_meta.get("allow_insecure", True)),
+            connect_host=relay_ips[0] if relay_ips else p_host,
+            log_callback=lambda msg: self.ctx.emit_log("SYSTEM", msg),
+        )
+        port = relay.start()
+        return relay, port, relay_ips
+
+    def _start_masque_relay_for_profile(
+        self, prof: dict[str, Any]
+    ) -> tuple[MasqueRelay, int, list[str]] | None:
+        """Start a local MasqueRelay (usque.exe) if `prof` uses `_warp_masque`; otherwise None."""
+        ob_dict = prof.get("outbound") or {}
+        masque_meta = ob_dict.get("_warp_masque") if isinstance(ob_dict, dict) else None
+        if not (isinstance(masque_meta, dict) and masque_meta.get("enabled")):
+            return None
+        usque_bin = find_usque_binary(self.ctx.base_dir, self.ctx.data_dir)
+        if usque_bin is None:
+            raise FileNotFoundError("usque.exe not found in bin/. Reinstall ModBox VPN or place usque.exe in bin/.")
+        raw_cfg_path = str(masque_meta.get("config_path") or "").strip()
+        if raw_cfg_path:
+            cfg_path = Path(raw_cfg_path)
+        else:
+            pid = str(prof.get("id") or "default").strip()
+            safe_pid = re.sub(r"[^A-Za-z0-9_-]+", "_", pid) or "default"
+            cfg_path = self.ctx.data_dir / f"masque_{safe_pid}.json"
+        relay = MasqueRelay(
+            usque_bin=usque_bin,
+            config_path=cfg_path,
+            connect_port=int(masque_meta.get("connect_port") or 443),
+            use_http2=bool(masque_meta.get("use_http2", False)),
+            sni_address=str(masque_meta.get("sni_address") or "").strip(),
+            mtu=int(masque_meta.get("mtu") or 1280),
+            log_callback=lambda msg: self.ctx.emit_log("SYSTEM", msg),
+        )
+        port = relay.start()
+        ips = list(MASQUE_DIRECT_HOSTS)
+        ep_v4 = str(masque_meta.get("endpoint_v4") or relay.endpoint_v4 or "").strip()
+        if ep_v4 and ep_v4 not in ips:
+            ips.append(ep_v4)
+        return relay, port, ips
+
+    def connect(self, profile: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            was_running = self.is_running
+            if was_running:
+                self.disconnect()
+                # Give Windows NDIS/Wintun a brief settle window after clean shutdown
+                # so rapid reconnects (e.g. Apply & Reconnect) never race the closing adapter.
+                time.sleep(0.35)
+
+            core = self.find_core_binary()
+            if not core:
+                self._last_error = "sing-box.exe not found. Put sing-box.exe in bin/ or set Core Path in Settings."
+                return {"ok": False, "error": self._last_error}
+
+            settings = self.ctx.settings_store.load()
+            engine = dict(settings.get("engine", {}))
+
+            # Pick collision-free local ports
+            mixed_port = pick_free_port(int(engine.get("mixed_port", 12081)))
+            clash_port = pick_free_port(int(engine.get("clash_api_port", 19090)))
+            if clash_port == mixed_port:
+                clash_port = pick_free_port(0)
+            engine["mixed_port"] = mixed_port
+            engine["clash_api_port"] = clash_port
+            clash_secret = secrets.token_hex(16)
+
+            # Fetch split_tunnel & saved profiles BEFORE resolving IPs / starting relays
+            # so all extra split-tunnel target profiles are resolved and relays started cleanly.
+            early_split_tunnel: dict[str, Any] | None = None
+            split_mod = self.ctx.get_module("split_tunnel") if self.ctx else None
+            if split_mod is not None:
+                if hasattr(split_mod, "get_config"):
+                    try:
+                        early_split_tunnel = split_mod.get_config()
+                    except Exception:
+                        early_split_tunnel = None
+                elif hasattr(split_mod, "contribute_config"):
+                    try:
+                        tmp_inputs: dict[str, Any] = {}
+                        split_mod.contribute_config(tmp_inputs)
+                        early_split_tunnel = tmp_inputs.get("split_tunnel")
+                    except Exception:
+                        early_split_tunnel = None
+
+            all_profiles: list[dict[str, Any]] = []
+            cfg_mod = self.ctx.get_module("configs") if self.ctx else None
+            if cfg_mod is not None and hasattr(cfg_mod, "list_profiles"):
+                try:
+                    listed = cfg_mod.list_profiles() or {}
+                    all_profiles = list(listed.get("profiles") or [])
+                except Exception:
+                    all_profiles = []
+
+            profiles_by_id = {
+                str(p.get("id") or "").strip(): p
+                for p in all_profiles
+                if isinstance(p, dict) and p.get("id")
+            }
+            needed_extra_ids, direct_outer_hosts = extract_all_needed_profile_ids(
+                profile,
+                engine,
+                early_split_tunnel,
+                all_profiles,
+            )
+            referenced_extra_profiles = [
+                profiles_by_id[pid] for pid in needed_extra_ids if pid in profiles_by_id
+            ]
+
+            # Resolve ONLY outermost direct hops' hosts before TUN comes up so inner
+            # chained hops (e.g. Cloudflare WARP inside VLESS) are NOT excluded from TUN.
+            resolved_ips: list[str] = []
+            resolved_host_map: dict[str, list[str]] = {}
+            include_v6 = not bool(engine.get("block_ipv6", True))
+            for h in direct_outer_hosts:
+                ips = resolve_server_ipv4s(h)
+                if not ips and was_running:
+                    time.sleep(0.25)
+                    ips = resolve_server_ipv4s(h)
+                if ips:
+                    self._last_resolved_ips[h] = list(ips)
+                elif h in self._last_resolved_ips:
+                    ips = list(self._last_resolved_ips[h])
+                ips_v6 = resolve_server_ipv6s(h) if include_v6 else []
+                combined_host_ips = list(dict.fromkeys([*ips, *ips_v6]))
+                if combined_host_ips:
+                    resolved_host_map[h] = combined_host_ips
+                for ip in ips:
+                    if ip not in resolved_ips:
+                        resolved_ips.append(ip)
+
+            resolved_direct_dns: str | None = None
+            raw_direct_dns = str(engine.get("direct_dns") or "auto").strip()
+            if raw_direct_dns.lower() == "auto":
+                resolved_direct_dns = self._pick_working_direct_dns()
+
+            # Optional local SSH Payload / WebSocket / SSL+SNI relays (primary + chain hops + split targets)
+            ssh_relay_port: int | None = None
+            ssh_relay_ips: list[str] = []
+            try:
+                primary_relay_info = self._start_ssh_payload_relay_for_profile(profile)
+            except Exception as exc:
+                self._stop_ssh_relay()
+                self._last_error = f"SSH payload relay failed: {exc}"
+                self.ctx.emit_log("ERROR", self._last_error)
+                return {"ok": False, "error": self._last_error}
+            if primary_relay_info is not None:
+                relay, ssh_relay_port, relay_ips = primary_relay_info
+                self._ssh_relay = relay
+                for ip in relay_ips:
+                    if ip not in ssh_relay_ips:
+                        ssh_relay_ips.append(ip)
+                    if ip not in resolved_ips:
+                        resolved_ips.append(ip)
+
+            extra_ssh_relay_ports: dict[str, int] = {}
+            for extra_prof in referenced_extra_profiles:
+                pid = str(extra_prof.get("id") or "").strip()
+                try:
+                    extra_relay_info = self._start_ssh_payload_relay_for_profile(extra_prof)
+                except Exception as exc:
+                    self._stop_ssh_relay()
+                    self._last_error = (
+                        f"Chained/Split-tunnel SSH payload relay failed for '{extra_prof.get('name') or pid}': {exc}"
+                    )
+                    self.ctx.emit_log("ERROR", self._last_error)
+                    return {"ok": False, "error": self._last_error}
+                if extra_relay_info is not None:
+                    extra_relay, extra_port, extra_relay_ips = extra_relay_info
+                    self._extra_ssh_relays.append(extra_relay)
+                    extra_ssh_relay_ports[pid] = extra_port
+                    for ip in extra_relay_ips:
+                        if ip not in ssh_relay_ips:
+                            ssh_relay_ips.append(ip)
+                        if ip not in resolved_ips:
+                            resolved_ips.append(ip)
+
+            # Optional native Cloudflare WARP MASQUE (usque.exe) relays
+            masque_relay_port: int | None = None
+            extra_masque_relay_ports: dict[str, int] = {}
+            try:
+                primary_masque = self._start_masque_relay_for_profile(profile)
+            except Exception as exc:
+                self._stop_ssh_relay()
+                self._stop_masque_relay()
+                self._last_error = f"WARP MASQUE relay failed: {exc}"
+                self.ctx.emit_log("ERROR", self._last_error)
+                return {"ok": False, "error": self._last_error}
+            if primary_masque is not None:
+                m_relay, masque_relay_port, m_ips = primary_masque
+                self._masque_relay = m_relay
+                for ip in m_ips:
+                    if ip not in resolved_ips:
+                        resolved_ips.append(ip)
+
+            for extra_prof in referenced_extra_profiles:
+                pid = str(extra_prof.get("id") or "").strip()
+                try:
+                    extra_masque = self._start_masque_relay_for_profile(extra_prof)
+                except Exception as exc:
+                    self._stop_ssh_relay()
+                    self._stop_masque_relay()
+                    self._last_error = f"WARP MASQUE relay failed for '{extra_prof.get('name') or pid}': {exc}"
+                    self.ctx.emit_log("ERROR", self._last_error)
+                    return {"ok": False, "error": self._last_error}
+                if extra_masque is not None:
+                    em_relay, em_port, em_ips = extra_masque
+                    self._extra_masque_relays.append(em_relay)
+                    extra_masque_relay_ports[pid] = em_port
+                    for ip in em_ips:
+                        if ip not in resolved_ips:
+                            resolved_ips.append(ip)
+
+            runtime: dict[str, Any] = {
+                "core_path": str(core),
+                "mixed_port": mixed_port,
+                "clash_port": clash_port,
+                "clash_secret": clash_secret,
+                "resolved_server_ips": resolved_ips,
+                "ssh_payload_relay_port": ssh_relay_port,
+                "ssh_payload_relay_ips": ssh_relay_ips,
+                "extra_ssh_relay_ports": dict(extra_ssh_relay_ports),
+                "masque_relay_port": masque_relay_port,
+                "extra_masque_relay_ports": dict(extra_masque_relay_ports),
+                "tun_enabled": bool(engine.get("tun_enabled", True)),
+                "tun_interface_name": engine.get("tun_interface_name") or "ModBoxVPN",
+                "tun_address": engine.get("tun_address") or "172.19.0.1/30",
+            }
+
+            # Let modules prepare before config build (e.g., start bandwidth limiter local relays)
+            if self.ctx.registry:
+                self.ctx.registry.dispatch("on_before_connect", profile, runtime)
+
+            config_inputs: dict[str, Any] = {
+                "split_tunnel": None,
+                "limiter_relays": [],
+                "global_limiter_relay": None,
+            }
+            if self.ctx.registry:
+                self.ctx.registry.dispatch("contribute_config", config_inputs)
+
+            try:
+                config = build_singbox_config(
+                    profile=profile,
+                    engine=engine,
+                    split_tunnel=config_inputs.get("split_tunnel"),
+                    limiter_relays=config_inputs.get("limiter_relays"),
+                    global_limiter_relay=config_inputs.get("global_limiter_relay"),
+                    ssh_payload_relay_port=ssh_relay_port,
+                    masque_relay_port=masque_relay_port,
+                    clash_secret=clash_secret,
+                    resolved_server_ips=resolved_ips,
+                    resolved_server_hosts=resolved_host_map,
+                    resolved_direct_dns=resolved_direct_dns,
+                    extra_profiles=all_profiles,
+                    extra_ssh_relay_ports=extra_ssh_relay_ports,
+                    extra_masque_relay_ports=extra_masque_relay_ports,
+                )
+            except Exception as exc:
+                self._stop_ssh_relay()
+                self._stop_masque_relay()
+                self._last_error = f"Config build error: {exc}"
+                self.ctx.emit_log("ERROR", self._last_error)
+                return {"ok": False, "error": self._last_error}
+
+            ok_check, check_msg = self.validate_config(config)
+            if not ok_check:
+                self._stop_ssh_relay()
+                self._stop_masque_relay()
+                self._last_error = f"sing-box config validation failed: {check_msg}"
+                self.ctx.emit_log("ERROR", self._last_error)
+                return {"ok": False, "error": self._last_error}
+
+            self._last_config = config
+            self._last_error = None
+            self._stopping = False
+            payload = json.dumps(config).encode("utf-8")
+
+            self.ctx.emit_log(
+                "SYSTEM",
+                f"Starting sing-box ({core.name}) -> {profile.get('name')} "
+                f"[TUN={'ON' if runtime['tun_enabled'] else 'OFF'}, stack={engine.get('tun_stack')}, "
+                f"mtu={engine.get('tun_mtu')}, mixed=127.0.0.1:{mixed_port}, clash=127.0.0.1:{clash_port}]",
+            )
+
+            max_attempts = 2 if runtime["tun_enabled"] else 1
+            ready_timeout = 12.0 if runtime["tun_enabled"] else 8.0
+            last_err = ""
+            started_proc: subprocess.Popen[bytes] | None = None
+
+            for attempt in range(max_attempts):
+                startup_lines: list[str] = []
+                try:
+                    proc = self._spawn_core(core, payload)
+                except Exception as exc:
+                    last_err = f"Failed to launch sing-box: {exc}"
+                    self.ctx.emit_log("ERROR", last_err)
+                    break
+
+                reader = threading.Thread(
+                    target=self._read_output,
+                    args=(proc, startup_lines),
+                    daemon=True,
+                    name="singbox-logs",
+                )
+                reader.start()
+
+                # Wait up to 20s in TUN mode so Wintun's 15s orphaned-adapter cleanup finishes
+                # cleanly before retry; healthy boots still return in <1s once Clash API answers.
+                ready = self._wait_until_ready(proc, clash_port, clash_secret, timeout=ready_timeout)
+                if ready:
+                    started_proc = proc
+                    self._reader_thread = reader
+                    break
+
+                # Not ready (crashed or Wintun stalled) — stop it cleanly before reporting/retrying
+                rc = proc.poll()
+                if rc is None:
+                    _graceful_stop_process(proc, timeout=3.0)
+                    rc = proc.poll()
+                reader.join(timeout=0.5)
+                last_err = self._extract_startup_error(startup_lines, rc)
+
+                wintun_busy = any(
+                    needle in last_err.lower()
+                    for needle in (
+                        "already exists",
+                        "open existing adapter",
+                        "configure tun interface",
+                        "did not become ready",
+                    )
+                )
+                if attempt + 1 < max_attempts and wintun_busy:
+                    self.ctx.emit_log(
+                        "SYSTEM",
+                        "TUN adapter was still releasing from previous session; retrying cleanly in 1.5s...",
+                    )
+                    time.sleep(1.5)
+                    continue
+                break
+
+            if started_proc is None:
+                self._stop_ssh_relay()
+                self._stop_masque_relay()
+                self._proc = None
+                self._connected_at = None
+                self._runtime = {}
+                self._last_error = last_err or "Failed to start sing-box."
+                self.ctx.emit_log("ERROR", self._last_error)
+                if self.ctx.registry:
+                    self.ctx.registry.dispatch("on_disconnected")
+                return {"ok": False, "error": self._last_error, "status": self.get_status()}
+
+            self._proc = started_proc
+            self._active_profile = profile
+            self._runtime = runtime
+            self._write_session_marker(True, runtime["tun_interface_name"])
+
+            if os.name == "nt" and runtime["tun_enabled"] and engine.get("bypass_lan", True):
+                self._apply_windows_mdns_routes(runtime["tun_interface_name"])
+                self._write_session_marker(True, runtime["tun_interface_name"], self._mdns_routes)
+
+            probe_ok, probe_err = self._verify_tunnel_connectivity(started_proc, mixed_port, timeout=6.0)
+            if not probe_ok:
+                self._stopping = True
+                self._proc = None
+                _graceful_stop_process(started_proc, timeout=3.0)
+                self._cleanup_windows_mdns_routes()
+                self._stop_ssh_relay()
+                self._stop_masque_relay()
+                self._connected_at = None
+                self._runtime = {}
+                self._last_error = probe_err
+                self._write_session_marker(False)
+                self.ctx.emit_log("ERROR", probe_err)
+                if self.ctx.registry:
+                    self.ctx.registry.dispatch("on_disconnected")
+                return {"ok": False, "error": probe_err, "status": self.get_status()}
+
+            self._connected_at = time.time()
+
+            self._watcher_thread = threading.Thread(
+                target=self._watch_process, args=(self._proc,), daemon=True, name="singbox-watch"
+            )
+            self._watcher_thread.start()
+
+            if self.ctx.registry:
+                self.ctx.registry.dispatch("on_connected", profile, runtime)
+
+            return {"ok": True, "status": self.get_status()}
+
+    @staticmethod
+    def _run_net_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=CREATE_NO_WINDOW,
+        )
+
+    def _discover_physical_lan_interface_idx(self, tun_if_name: str) -> int | None:
+        """Return interface index of lowest-metric active physical IPv4 default-route adapter."""
+        if os.name != "nt":
+            return None
+        try:
+            iface_res = self._run_net_cmd(["netsh", "interface", "ipv4", "show", "interfaces"])
+            route_res = self._run_net_cmd(["netsh", "interface", "ipv4", "show", "route"])
+        except Exception:
+            return None
+
+        if iface_res.returncode != 0 or route_res.returncode != 0:
+            return None
+
+        tun_norm = (tun_if_name or "").strip().lower()
+        ifaces: dict[int, tuple[int, str]] = {}
+        for raw_line in (iface_res.stdout or "").splitlines():
+            parts = raw_line.strip().split(None, 4)
+            if len(parts) < 5:
+                continue
+            try:
+                idx = int(parts[0])
+                iface_met = int(parts[1])
+                int(parts[2])
+            except ValueError:
+                continue
+            state = parts[3].strip().lower()
+            name = parts[4].strip()
+            if idx == 1 or "loopback" in name.lower():
+                continue
+            if tun_norm and name.lower() == tun_norm:
+                continue
+            if state == "disconnected":
+                continue
+            ifaces[idx] = (iface_met, name)
+
+        candidates: list[tuple[int, int, int]] = []
+        for raw_line in (route_res.stdout or "").splitlines():
+            parts = raw_line.strip().split(None, 5)
+            if len(parts) < 5:
+                continue
+            try:
+                route_met = int(parts[2])
+                idx = int(parts[4])
+            except ValueError:
+                continue
+            prefix = parts[3].strip()
+            if prefix != "0.0.0.0/0" or idx not in ifaces:
+                continue
+            iface_met, _name = ifaces[idx]
+            candidates.append((iface_met + route_met, route_met, idx))
+
+        if not candidates:
+            return None
+        candidates.sort()
+        return candidates[0][2]
+
+    def _apply_windows_mdns_routes(self, tun_if_name: str) -> None:
+        """Pin link-local mDNS multicast routes on the physical LAN adapter via longest-prefix match."""
+        if os.name != "nt":
+            return
+        if self._mdns_routes:
+            self._cleanup_windows_mdns_routes()
+
+        phys_idx = self._discover_physical_lan_interface_idx(tun_if_name)
+        if phys_idx is None:
+            self.ctx.emit_log("SYSTEM", "Skipped pinning mDNS routes: no active physical LAN interface found.")
+            return
+
+        targets = [
+            ("224.0.0.0/24", "224.0.0.0", "255.255.255.0"),
+            ("224.0.0.251/32", "224.0.0.251", "255.255.255.255"),
+        ]
+        added_prefixes: list[str] = []
+        for prefix, ip_addr, mask in targets:
+            cmds = [
+                ["netsh", "interface", "ipv4", "add", "route", f"prefix={prefix}", f"interface={phys_idx}", "nexthop=0.0.0.0", "metric=1", "store=active"],
+                ["netsh", "interface", "ipv4", "set", "route", f"prefix={prefix}", f"interface={phys_idx}", "nexthop=0.0.0.0", "metric=1", "store=active"],
+                ["route.exe", "ADD", ip_addr, "MASK", mask, "0.0.0.0", "METRIC", "1", "IF", str(phys_idx)],
+            ]
+            ok = False
+            for cmd in cmds:
+                try:
+                    if self._run_net_cmd(cmd).returncode == 0:
+                        ok = True
+                        break
+                except Exception:
+                    continue
+
+            if ok:
+                self._mdns_routes.append((prefix, phys_idx))
+                added_prefixes.append(prefix)
+
+        if added_prefixes:
+            self.ctx.emit_log(
+                "SYSTEM",
+                f"Pinned local mDNS ({', '.join(added_prefixes)}) to physical LAN interface #{phys_idx}.",
+            )
+
+    def _cleanup_windows_mdns_routes(self) -> None:
+        if not self._mdns_routes:
+            return
+        routes = list(self._mdns_routes)
+        self._mdns_routes.clear()
+        if os.name != "nt":
+            return
+        for prefix, phys_idx in routes:
+            try:
+                self._run_net_cmd(
+                    [
+                        "netsh",
+                        "interface",
+                        "ipv4",
+                        "delete",
+                        "route",
+                        f"prefix={prefix}",
+                        f"interface={phys_idx}",
+                        "store=active",
+                    ]
+                )
+            except Exception:
+                pass
+
+    def _stop_ssh_relay(self) -> None:
+        relay = self._ssh_relay
+        self._ssh_relay = None
+        if relay is not None:
+            try:
+                relay.stop()
+            except Exception:
+                pass
+        extra_relays = list(self._extra_ssh_relays)
+        self._extra_ssh_relays.clear()
+        for extra_relay in extra_relays:
+            try:
+                extra_relay.stop()
+            except Exception:
+                pass
+
+    def _stop_masque_relay(self) -> None:
+        relay = self._masque_relay
+        self._masque_relay = None
+        if relay is not None:
+            try:
+                relay.stop()
+            except Exception:
+                pass
+        extra_relays = list(self._extra_masque_relays)
+        self._extra_masque_relays.clear()
+        for extra_relay in extra_relays:
+            try:
+                extra_relay.stop()
+            except Exception:
+                pass
+
+    def disconnect(self) -> dict[str, Any]:
+        with self._lock:
+            self._stopping = True
+            proc = self._proc
+            self._proc = None
+            if proc is not None and proc.poll() is None:
+                self.ctx.emit_log("SYSTEM", "Stopping sing-box core...")
+                _graceful_stop_process(proc, timeout=3.5)
+            self._cleanup_windows_mdns_routes()
+            self._stop_ssh_relay()
+            self._stop_masque_relay()
+            self._connected_at = None
+            self._runtime = {}
+            self._write_session_marker(False)
+            if self.ctx.registry:
+                self.ctx.registry.dispatch("on_disconnected")
+            return {"ok": True, "status": self.get_status()}
+
+    def _write_session_marker(
+        self,
+        active: bool,
+        tun_if_name: str = "ModBoxVPN",
+        mdns_routes: list[tuple[str, int]] | None = None,
+    ) -> None:
+        try:
+            if not active:
+                if self._session_marker_path.exists():
+                    self._session_marker_path.unlink()
+                return
+            payload = {
+                "active": True,
+                "pid": os.getpid(),
+                "tun_interface": tun_if_name,
+                "mdns_routes": [[p, int(idx)] for p, idx in (mdns_routes or [])],
+                "ts": time.time(),
+            }
+            self._session_marker_path.parent.mkdir(parents=True, exist_ok=True)
+            self._session_marker_path.write_text(json.dumps(payload), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _pick_working_direct_dns(self) -> str:
+        """Select a working direct-dns resolver (local DNS / Cloudflare / Quad9 / Google)."""
+        candidates = [
+            ("1.1.1.1", 53, "udp://1.1.1.1"),
+            ("9.9.9.9", 53, "udp://9.9.9.9"),
+            ("8.8.8.8", 53, "udp://8.8.8.8"),
+            ("1.1.1.1", 443, "https://1.1.1.1/dns-query"),
+        ]
+        # Prefer TCP port check against 1.1.1.1:443 / 853 or 53 so ISP port-53 blocks don't pass falsely
+        tcp_candidates = [
+            ("1.1.1.1", 443, "https://1.1.1.1/dns-query"),
+            ("9.9.9.9", 443, "https://9.9.9.9/dns-query"),
+            ("8.8.8.8", 443, "https://8.8.8.8/dns-query"),
+            ("1.1.1.1", 53, "tcp://1.1.1.1"),
+            ("9.9.9.9", 53, "tcp://9.9.9.9"),
+            ("8.8.8.8", 53, "tcp://8.8.8.8"),
+        ]
+        for host, port, spec in tcp_candidates:
+            try:
+                with socket.create_connection((host, port), timeout=0.45):
+                    return spec
+            except OSError:
+                continue
+        return "local"
+
+    def _verify_tunnel_connectivity(
+        self,
+        proc: subprocess.Popen[bytes],
+        mixed_port: int,
+        *,
+        timeout: float = 6.0,
+    ) -> tuple[bool, str]:
+        """Verify actual DNS + HTTP egress through the running sing-box tunnel before reporting Connected."""
+        proxy_url = f"http://127.0.0.1:{mixed_port}"
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+        )
+        probe_urls = (
+            "http://cp.cloudflare.com/generate_204",
+            "http://connectivitycheck.gstatic.com/generate_204",
+            "http://detectportal.firefox.com/canonical.html",
+        )
+        deadline = time.time() + timeout
+        last_reason = "no response"
+        for url in probe_urls:
+            if proc.poll() is not None:
+                return False, "sing-box exited during connectivity check."
+            rem = deadline - time.time()
+            if rem <= 0.2:
+                break
+            try:
+                req = urllib.request.Request(url, method="GET", headers={"User-Agent": "ModBoxVPN-Probe/1.0"})
+                with opener.open(req, timeout=min(2.5, rem)) as resp:
+                    if 200 <= int(getattr(resp, "status", 0) or 0) < 400:
+                        return True, ""
+            except Exception as exc:
+                last_reason = str(exc)
+        return (
+            False,
+            f"Tunnel started, but internet connectivity check failed ({last_reason}). "
+            "Check your server config or network.",
+        )
+
+    def _cleanup_all_mdns_routes(self) -> int:
+        """Sweep any lingering 224.0.0.0/24 or 224.0.0.251/32 active mDNS routes on Windows."""
+        if os.name != "nt":
+            return 0
+        removed = 0
+        try:
+            route_res = self._run_net_cmd(["netsh", "interface", "ipv4", "show", "route"])
+            if route_res.returncode != 0:
+                return 0
+            seen: set[tuple[str, int]] = set()
+            for raw_line in (route_res.stdout or "").splitlines():
+                parts = raw_line.strip().split(None, 5)
+                if len(parts) < 5:
+                    continue
+                prefix = parts[3].strip()
+                if prefix not in ("224.0.0.0/24", "224.0.0.251/32"):
+                    continue
+                try:
+                    idx = int(parts[4])
+                except ValueError:
+                    continue
+                if (prefix, idx) in seen:
+                    continue
+                seen.add((prefix, idx))
+                res = self._run_net_cmd(
+                    [
+                        "netsh",
+                        "interface",
+                        "ipv4",
+                        "delete",
+                        "route",
+                        f"prefix={prefix}",
+                        f"interface={idx}",
+                        "store=active",
+                    ]
+                )
+                if res.returncode == 0:
+                    removed += 1
+        except Exception:
+            pass
+        return removed
+
+    def _cleanup_stale_tun_routes(self, tun_if_name: str = "ModBoxVPN") -> int:
+        """Remove orphaned TUN split routes (0.0.0.0/1, 128.0.0.0/1, 172.19.0.x) for ModBoxVPN."""
+        if os.name != "nt":
+            return 0
+        removed = 0
+        try:
+            route_res = self._run_net_cmd(["netsh", "interface", "ipv4", "show", "route"])
+            if route_res.returncode != 0:
+                return 0
+            tun_low = (tun_if_name or "ModBoxVPN").strip().lower()
+            for raw_line in (route_res.stdout or "").splitlines():
+                parts = raw_line.strip().split(None, 5)
+                if len(parts) < 6:
+                    continue
+                prefix = parts[3].strip()
+                gw_or_if = parts[5].strip().lower()
+                if tun_low not in gw_or_if:
+                    continue
+                if prefix in ("0.0.0.0/1", "128.0.0.0/1") or prefix.startswith("172.19.0."):
+                    try:
+                        idx = int(parts[4])
+                    except ValueError:
+                        continue
+                    res = self._run_net_cmd(
+                        [
+                            "netsh",
+                            "interface",
+                            "ipv4",
+                            "delete",
+                            "route",
+                            f"prefix={prefix}",
+                            f"interface={idx}",
+                            "store=active",
+                        ]
+                    )
+                    if res.returncode == 0:
+                        removed += 1
+        except Exception:
+            pass
+        return removed
+
+    def _revert_smart_dns_on_cleanup(self) -> bool:
+        """Revert DisableSmartNameResolution if ModBox VPN set it."""
+        win_mod = self.ctx.get_module("windows_integration") if self.ctx else None
+        if win_mod is not None and hasattr(win_mod, "revert_smart_dns_if_owned"):
+            try:
+                return bool(win_mod.revert_smart_dns_if_owned())
+            except Exception:
+                pass
+        if os.name != "nt":
+            return False
+        try:
+            win_json = self.ctx.data_dir / "windows.json"
+            if win_json.exists():
+                data = json.loads(win_json.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("_smart_dns_set_by_modbox"):
+                    from modules.windows_integration import set_disable_smart_name_resolution
+
+                    ok, changed, _msg = set_disable_smart_name_resolution(False)
+                    if ok:
+                        data["_smart_dns_set_by_modbox"] = False
+                        win_json.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                        return changed
+        except Exception:
+            pass
+        return False
+
+    def recover_dirty_state(self) -> dict[str, Any] | None:
+        """Fast startup recovery: sweep leftovers only if previous run crashed or orphans exist."""
+        self._clear_stale_modbox_system_proxy()
+        self._revert_smart_dns_on_cleanup()
+
+        dirty = False
+        if self._session_marker_path.exists():
+            try:
+                marker = json.loads(self._session_marker_path.read_text(encoding="utf-8"))
+                if isinstance(marker, dict) and marker.get("active"):
+                    dirty = True
+            except Exception:
+                dirty = True
+
+        if not dirty and os.name == "nt":
+            try:
+                import psutil
+
+                bin_dirs = {
+                    str((self.ctx.base_dir / "bin").resolve()).lower(),
+                    str((self.ctx.data_dir / "bin").resolve()).lower(),
+                }
+                for p in psutil.process_iter(["name", "exe"]):
+                    try:
+                        pname = str(p.info.get("name") or "").lower()
+                        if pname in ("sing-box.exe", "usque.exe"):
+                            pexe = str(p.info.get("exe") or "").strip()
+                            if pexe and str(Path(pexe).resolve().parent).lower() in bin_dirs:
+                                dirty = True
+                                break
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        continue
+            except Exception:
+                pass
+
+        if dirty:
+            self.ctx.emit_log("SYSTEM", "Detected unclean previous VPN exit — running automatic network cleanup.")
+            return self.repair_network()
+        return None
+
+    def _cleanup_stale_nrpt_rules(self) -> bool:
+        """Remove orphaned sing-box / ModBoxVPN Windows DNS NRPT rules (non-fatal if not admin)."""
+        if os.name != "nt":
+            return False
+        try:
+            ps_cmd = (
+                "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | "
+                "Where-Object { $_.Comment -match 'sing-box|ModBoxVPN' -or "
+                "($_.NameServers -join ',') -match '172\\.19\\.0\\.' } | "
+                "Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
+            )
+            res = self._run_net_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd])
+            return res.returncode == 0
+        except Exception:
+            return False
+
+    def _cleanup_orphaned_binaries(self) -> list[int]:
+        """Terminate orphaned sing-box.exe / usque.exe processes launched from ModBox's bin/ dir."""
+        if os.name != "nt":
+            return []
+        killed: list[int] = []
+        bin_dirs = {str((self.ctx.base_dir / "bin").resolve()).lower(), str((self.ctx.data_dir / "bin").resolve()).lower()}
+        try:
+            ps_cmd = (
+                "Get-CimInstance Win32_Process -Filter \"Name='sing-box.exe' OR Name='usque.exe'\" "
+                "-ErrorAction SilentlyContinue | Select-Object ProcessId, ExecutablePath | ConvertTo-Json -Compress"
+            )
+            res = self._run_net_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd])
+            raw = (res.stdout or "").strip()
+            if not raw:
+                return []
+            items = json.loads(raw)
+            if isinstance(items, dict):
+                items = [items]
+            active_pid = self._proc.pid if (self._proc and self._proc.poll() is None) else None
+            for item in items or []:
+                pid = int(item.get("ProcessId") or 0)
+                exe_path = str(item.get("ExecutablePath") or "").strip()
+                if not pid or pid == active_pid or not exe_path:
+                    continue
+                parent_dir = str(Path(exe_path).resolve().parent).lower()
+                if parent_dir in bin_dirs:
+                    self._run_net_cmd(["taskkill", "/F", "/PID", str(pid)])
+                    killed.append(pid)
+        except Exception:
+            pass
+        return killed
+
+    def _clear_stale_modbox_system_proxy(self) -> bool:
+        """Clear HKCU Internet Settings ProxyEnable=0 ONLY if pointing to ModBox's local mixed port."""
+        if os.name != "nt":
+            return False
+        try:
+            import winreg
+
+            settings = self.ctx.settings_store.load()
+            mixed_port = int((settings.get("engine") or {}).get("mixed_port") or 12081)
+            key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ | winreg.KEY_WRITE) as key:
+                try:
+                    proxy_srv, _ = winreg.QueryValueEx(key, "ProxyServer")
+                except OSError:
+                    return False
+                srv_str = str(proxy_srv or "").strip().lower()
+                if f"127.0.0.1:{mixed_port}" in srv_str:
+                    winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def repair_network(self) -> dict[str, Any]:
+        """Full 1-click Windows network recovery: stop cores, disarm kill switch, clean routes/NRPT/proxy/DNS."""
+        with self._lock:
+            self.disconnect()
+            killed = self._cleanup_orphaned_binaries()
+            mdns_cleaned = self._cleanup_all_mdns_routes()
+            tun_routes_cleaned = self._cleanup_stale_tun_routes()
+            nrpt_ok = self._cleanup_stale_nrpt_rules()
+            proxy_cleared = self._clear_stale_modbox_system_proxy()
+            smart_dns_reverted = self._revert_smart_dns_on_cleanup()
+            self._write_session_marker(False)
+            dns_flushed = False
+            if os.name == "nt":
+                try:
+                    dns_flushed = self._run_net_cmd(["ipconfig", "/flushdns"]).returncode == 0
+                except Exception:
+                    dns_flushed = False
+            self.ctx.emit_log(
+                "SYSTEM",
+                f"Network repair completed (orphans_killed={len(killed)}, mdns_cleaned={mdns_cleaned}, "
+                f"tun_routes_cleaned={tun_routes_cleaned}, nrpt_cleaned={nrpt_ok}, "
+                f"proxy_cleared={proxy_cleared}, smart_dns_reverted={smart_dns_reverted}, dns_flushed={dns_flushed}).",
+            )
+            return {
+                "ok": True,
+                "orphans_killed": killed,
+                "mdns_cleaned": mdns_cleaned,
+                "tun_routes_cleaned": tun_routes_cleaned,
+                "nrpt_cleaned": nrpt_ok,
+                "proxy_cleared": proxy_cleared,
+                "smart_dns_reverted": smart_dns_reverted,
+                "dns_flushed": dns_flushed,
+                "status": self.get_status(),
+            }
+
+    def reconnect(self) -> dict[str, Any]:
+        with self._lock:
+            prof = self._active_profile
+            if not prof:
+                return {"ok": False, "error": "No active profile to reconnect."}
+            return self.connect(prof)
+
+    @staticmethod
+    def _build_loopback_opener() -> urllib.request.OpenerDirector:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _wait_until_ready(
+        self, proc: subprocess.Popen[bytes], clash_port: int, clash_secret: str, timeout: float
+    ) -> bool:
+        deadline = time.time() + timeout
+        url = f"http://127.0.0.1:{clash_port}/version"
+        headers = {"Authorization": f"Bearer {clash_secret}"} if clash_secret else {}
+        opener = self._build_loopback_opener()
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                return False
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with opener.open(req, timeout=0.4) as resp:
+                    if resp.status == 200:
+                        return True
+            except Exception:
+                time.sleep(0.15)
+        return False
+
+    def _read_output(
+        self, proc: subprocess.Popen[bytes], startup_lines: list[str] | None = None
+    ) -> None:
+        if not proc.stdout:
+            return
+        try:
+            for raw_line in iter(proc.stdout.readline, b""):
+                if not raw_line:
+                    break
+                text = raw_line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    if startup_lines is not None and len(startup_lines) < 80:
+                        startup_lines.append(text)
+                    self.ctx.emit_log("CORE", text)
+        except Exception:
+            pass
+
+    def _watch_process(self, proc: subprocess.Popen[bytes]) -> None:
+        rc = proc.wait()
+        with self._lock:
+            if self._stopping or self._proc is not proc:
+                return
+            self._proc = None
+            self._cleanup_windows_mdns_routes()
+            self._stop_ssh_relay()
+            self._stop_masque_relay()
+            self._connected_at = None
+            self._write_session_marker(False)
+            self._last_error = f"sing-box stopped unexpectedly (exit code {rc})."
+            self.ctx.emit_log("ERROR", self._last_error)
+            if self.ctx.registry:
+                self.ctx.registry.dispatch("on_disconnected")

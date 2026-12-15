@@ -1,0 +1,1659 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ModBox VPN</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body data-theme="obsidian-gold">
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">M</div>
+        <div class="brand-meta">
+          <div class="brand-title" id="app-name">ModBox VPN</div>
+          <div class="brand-sub ltr-val" id="core-ver">v1.3.0</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="nav-list">
+        <!-- Populated dynamically in app.js -->
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="side-status-row"><span class="status-dot" id="side-dot"></span><span id="side-state" data-i18n="status.disconnected">Disconnected</span></div>
+        <div id="side-admin" style="font-size: 11px;" data-i18n="status.checking">Checking privileges...</div>
+      </div>
+    </aside>
+
+    <!-- Main workspace -->
+    <div class="main">
+      <div class="admin-banner hidden" id="admin-banner">
+        <span data-i18n="admin.banner">Running without Administrator privileges. TUN Mode &amp; WFP Kill Switch require Admin rights.</span>
+        <button class="btn sm primary" id="btn-relaunch-admin" data-i18n="admin.relaunch">Restart as Administrator</button>
+      </div>
+
+      <div class="content">
+        <!-- 1. HOME (DASHBOARD) -->
+        <section class="tab-panel active" id="tab-dashboard">
+          <div class="page-header">
+            <div>
+              <h1 data-i18n="home.title">Home</h1>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+              <button class="btn primary" id="btn-dash-import" type="button" data-i18n="home.btn.import">Import Config / Link</button>
+            </div>
+          </div>
+
+          <div class="card hero-connect">
+            <button class="power-btn" id="btn-power" type="button">
+              <span class="power-icon">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v10"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>
+              </span>
+              <span id="power-label" data-i18n="home.btn.connect">CONNECT</span>
+            </button>
+            <div class="hero-meta">
+              <div class="hero-top-line">
+                <div class="hero-status" id="hero-status" data-i18n="status.disconnected">Disconnected</div>
+                <span class="hero-timer-chip ltr-val" id="hero-timer-chip">00:00:00</span>
+              </div>
+              <div class="hero-server" id="hero-server" data-i18n="home.select_server_hint">Select a server and click Connect</div>
+              <div class="hero-server-row">
+                <select id="dash-server-select" aria-label="Active Server"></select>
+                <button class="btn" id="btn-dash-reconnect" type="button" data-i18n="home.btn.reconnect">Reconnect</button>
+                <button class="btn" id="btn-dash-check-chain" type="button" data-i18n="home.btn.check_exit">Check Exit IP</button>
+              </div>
+              <div class="pill-row" id="hero-pills"></div>
+              <div class="warp-health-strip hidden" id="dash-warp-health"></div>
+            </div>
+          </div>
+
+          <!-- Friendly Empty-State Onboarding (shown when no servers are saved) -->
+          <div class="card empty-onboarding hidden" id="dash-empty-state">
+            <div class="empty-onboarding-body">
+              <div class="empty-onboarding-icon">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+              </div>
+              <div>
+                <h3 data-i18n="home.empty.title">Welcome to ModBox VPN</h3>
+                <p data-i18n="home.empty.desc">No servers added yet. Import a VPN link, subscription, or config file in one click to protect your connection.</p>
+              </div>
+            </div>
+            <div class="empty-onboarding-actions">
+              <button class="btn primary" id="btn-empty-paste" type="button" data-i18n="home.btn.paste_clipboard">Paste from Clipboard</button>
+              <button class="btn" id="btn-empty-import" type="button" data-i18n="home.btn.import">Import Config / Link</button>
+              <button class="btn" id="btn-empty-file" type="button" data-i18n="servers.import_wg_conf">Import .conf File</button>
+            </div>
+          </div>
+
+          <div class="grid-4" style="margin-bottom: 16px;">
+            <div class="stat-card">
+              <div class="stat-label" data-i18n="home.stat.download">Download Speed</div>
+              <div class="stat-value ltr-val" id="dash-down-speed">0 B/s</div>
+              <div class="stat-sub" id="dash-session-down">Session: 0 B</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label" data-i18n="home.stat.upload">Upload Speed</div>
+              <div class="stat-value ltr-val" id="dash-up-speed">0 B/s</div>
+              <div class="stat-sub" id="dash-session-up">Session: 0 B</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label" data-i18n="home.stat.uptime">Session Timer</div>
+              <div class="stat-value ltr-val" id="dash-uptime">00:00:00</div>
+              <div class="stat-sub" id="dash-pid" data-i18n="home.stat.core_idle">Core idle</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label" data-i18n="home.stat.today">Today's VPN Data</div>
+              <div class="stat-value ltr-val" id="dash-today-total">0 B</div>
+              <div class="stat-sub" id="dash-split-summary">Split Mode: global</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <span data-i18n="home.chart.title">Live Throughput</span>
+              <span style="font-size:11.5px; color:var(--text-muted);" data-i18n="home.chart.legend">Green = Download  |  Gold = Upload</span>
+            </div>
+            <canvas class="chart-canvas" id="dash-chart"></canvas>
+          </div>
+        </section>
+
+        <!-- 2. SERVERS & CONFIGS -->
+        <section class="tab-panel" id="tab-configs">
+          <div class="page-header">
+            <div>
+              <h1 data-i18n="servers.title">Servers &amp; Configs</h1>
+              <p data-i18n="servers.subtitle">Import VPN share links, WireGuard .conf files, subscriptions, or raw sing-box JSON</p>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button class="btn" id="btn-ping-all" data-i18n="servers.ping_all">Test Latency (Ping All)</button>
+              <button class="btn primary" id="btn-open-manual" data-i18n="servers.add_manual">+ Add Manual / JSON</button>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-title" data-i18n="servers.quick_import">Quick Import (Share Links, WireGuard .conf, Base64, or JSON)</div>
+              <textarea id="import-textarea" rows="4" data-i18n-placeholder="servers.import_ph" placeholder="Paste one or more vless://, vmess://, trojan://, ss://, hy2://, tuic://, wg://, ssh:// links, WireGuard .conf, Base64 subscription, or raw sing-box JSON..."></textarea>
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-top:10px;">
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <input type="file" id="wg-conf-file-input" accept=".conf,.txt" style="display:none;" />
+                  <button class="btn" id="btn-import-wg-conf" type="button" data-i18n="servers.import_wg_conf">Import .conf File</button>
+                </div>
+                <div style="display:flex; gap:8px;">
+                  <button class="btn" id="btn-import-clear" data-i18n="common.clear">Clear</button>
+                  <button class="btn primary" id="btn-import-submit" data-i18n="servers.import_submit">Import Configs</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title" data-i18n="servers.subs_title">Subscription URLs</div>
+              <div class="form-row" style="margin-bottom: 10px;">
+                <div class="field" style="flex:0.7;">
+                  <label data-i18n="servers.sub_name">Name</label>
+                  <input type="text" id="sub-name" data-i18n-placeholder="servers.sub_name_ph" placeholder="My Provider" />
+                </div>
+                <div class="field" style="flex:1.5;">
+                  <label data-i18n="servers.sub_url">Subscription URL</label>
+                  <input type="text" id="sub-url" dir="ltr" placeholder="https://example.com/sub" />
+                </div>
+                <button class="btn primary" id="btn-add-sub" data-i18n="servers.add_sync">Add &amp; Sync</button>
+              </div>
+              <div id="sub-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <span><span data-i18n="servers.saved_title">Saved Servers</span> (<span id="server-count" class="ltr-val">0</span>)</span>
+              <span style="font-size:11.5px; color:var(--text-muted);" data-i18n="servers.click_hint">Click a row to select active server</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th data-i18n="servers.col.name">Name</th>
+                    <th data-i18n="servers.col.proto">Protocol</th>
+                    <th data-i18n="servers.col.addr">Server : Port</th>
+                    <th data-i18n="servers.col.sec">Security / Net</th>
+                    <th data-i18n="servers.col.ping">Ping</th>
+                    <th class="text-end" data-i18n="servers.col.actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="server-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. SPLIT TUNNELING (APPS + WEBSITES) -->
+        <section class="tab-panel" id="tab-split">
+          <div class="page-header">
+            <div>
+              <h1 data-i18n="split.title">Split Tunneling — Apps &amp; Websites</h1>
+              <p data-i18n="split.subtitle">Bypass, force-proxy, block, or route Windows apps and websites/domains/IPs to any saved server config</p>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button class="btn primary" id="btn-split-apply" data-i18n="split.apply">Apply &amp; Reconnect</button>
+            </div>
+          </div>
+
+          <div class="grid-3" style="margin-bottom: 16px;">
+            <div class="mode-card" data-split-mode="global">
+              <h4 data-i18n="split.mode.global.title">Global Protection</h4>
+              <p data-i18n="split.mode.global.desc">All traffic goes through VPN. Explicit Bypass (Direct), Block, or Route to Config rules still apply.</p>
+            </div>
+            <div class="mode-card" data-split-mode="bypass">
+              <h4 data-i18n="split.mode.bypass.title">Bypass Selected</h4>
+              <p data-i18n="split.mode.bypass.desc">Selected apps &amp; websites go Direct (outside VPN); everything else uses VPN.</p>
+            </div>
+            <div class="mode-card" data-split-mode="proxy_only">
+              <h4 data-i18n="split.mode.proxy.title">Proxy Selected Only</h4>
+              <p data-i18n="split.mode.proxy.desc">ONLY selected apps &amp; websites use VPN; everything else stays Direct.</p>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <!-- Websites / Domains / IPs -->
+            <div class="card">
+              <div class="card-title">
+                <span data-i18n="split.web.title">Websites, Domains &amp; IP Ranges</span>
+              </div>
+              <div class="form-row" style="margin-bottom: 10px;">
+                <div class="field" style="flex:1.6;">
+                  <label data-i18n="split.web.input">Website URL, Domain, Keyword, or IP/CIDR</label>
+                  <input type="text" id="web-input" dir="ltr" data-i18n-placeholder="split.web.ph" placeholder="e.g. youtube.com, *.netflix.com, 1.1.1.1" />
+                </div>
+                <div class="field" style="flex:0.8; min-width:120px;">
+                  <label data-i18n="split.web.match">Match Type</label>
+                  <select id="web-match-type">
+                    <option value="auto" data-i18n="split.match.auto">Auto-detect</option>
+                    <option value="domain_suffix" data-i18n="split.match.domain_suffix">Domain + Subdomains</option>
+                    <option value="domain" data-i18n="split.match.domain">Exact Domain</option>
+                    <option value="domain_keyword" data-i18n="split.match.domain_keyword">Keyword</option>
+                    <option value="ip_cidr" data-i18n="split.match.ip_cidr">IP / CIDR</option>
+                    <option value="rule_set" data-i18n="split.match.rule_set">Geosite / GeoIP</option>
+                  </select>
+                </div>
+                <div class="field" style="flex:0.9; min-width:135px;">
+                  <label data-i18n="split.action">Action</label>
+                  <select id="web-action">
+                    <option value="direct" data-i18n="split.act.direct">Bypass (Direct)</option>
+                    <option value="mode" data-i18n="split.act.mode">Follow Mode</option>
+                    <option value="proxy" data-i18n="split.act.proxy">Force VPN</option>
+                    <option value="block" data-i18n="split.act.block">Block</option>
+                    <option value="profile" data-i18n="split.act.profile">Route to Config...</option>
+                  </select>
+                </div>
+                <div class="field hidden" id="web-target-profile-wrap" style="flex:1.1; min-width:165px;">
+                  <label data-i18n="split.target">Target Config</label>
+                  <select id="web-target-profile"></select>
+                </div>
+                <button class="btn primary" id="btn-add-web" data-i18n="common.add">Add</button>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th data-i18n="split.col.on">On</th>
+                      <th data-i18n="split.col.web">Website / Target</th>
+                      <th data-i18n="split.col.type">Type</th>
+                      <th data-i18n="split.col.action">Action</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody id="web-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Applications -->
+            <div class="card">
+              <div class="card-title">
+                <span data-i18n="split.app.title">Applications (Process Name)</span>
+                <button class="btn sm" id="btn-pick-running-split" data-i18n="split.app.pick">Pick Running App</button>
+              </div>
+              <div class="form-row" style="margin-bottom: 10px;">
+                <div class="field" style="flex:1.4;">
+                  <label data-i18n="split.app.exe">Executable Name</label>
+                  <input type="text" id="app-exe-input" dir="ltr" data-i18n-placeholder="split.app.ph" placeholder="e.g. chrome.exe, vlc.exe" />
+                </div>
+                <div class="field" style="flex:0.95; min-width:135px;">
+                  <label data-i18n="split.action">Action</label>
+                  <select id="app-action">
+                    <option value="mode" data-i18n="split.act.mode">Follow Mode</option>
+                    <option value="direct" data-i18n="split.act.direct">Bypass (Direct)</option>
+                    <option value="proxy" data-i18n="split.act.proxy">Force VPN</option>
+                    <option value="block" data-i18n="split.act.block">Block</option>
+                    <option value="profile" data-i18n="split.act.profile">Route to Config...</option>
+                  </select>
+                </div>
+                <div class="field hidden" id="app-target-profile-wrap" style="flex:1.1; min-width:165px;">
+                  <label data-i18n="split.target">Target Config</label>
+                  <select id="app-target-profile"></select>
+                </div>
+                <button class="btn primary" id="btn-add-app" data-i18n="common.add">Add</button>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th data-i18n="split.col.on">On</th>
+                      <th data-i18n="split.app.col">App / Executable</th>
+                      <th data-i18n="split.col.action">Action</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody id="app-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. TOOLS (TRAFFIC, BANDWIDTH LIMITER, LAN PROXY, KILL SWITCH, AI ASSISTANT) -->
+        <section class="tab-panel" id="tab-tools">
+          <div class="page-header">
+            <div>
+              <h1 data-i18n="nav.tools">Tools</h1>
+            </div>
+          </div>
+
+          <div class="sub-tabs" id="tools-subtabs">
+            <button class="btn primary sm" data-tool-tab="tool-traffic" data-mod-id="traffic_stats" data-i18n="tool.traffic">Traffic &amp; Usage</button>
+            <button class="btn sm" data-tool-tab="tool-limiter" data-mod-id="bandwidth_limiter" data-i18n="tool.limiter">Bandwidth Limiter</button>
+            <button class="btn sm" data-tool-tab="tool-lan" data-mod-id="lan_proxy" data-i18n="tool.lan">LAN Proxy</button>
+            <button class="btn sm" data-tool-tab="tool-killswitch" data-mod-id="kill_switch" data-i18n="tool.killswitch">Kill Switch</button>
+            <button class="btn sm" data-tool-tab="tool-ai" data-mod-id="ai_assistant" data-i18n="tool.ai">AI Assistant</button>
+          </div>
+
+          <!-- 4a. TRAFFIC & APP USAGE -->
+          <div class="tools-pane" id="tool-traffic">
+            <div class="page-header">
+              <div>
+                <h1 style="font-size:17px;" data-i18n="traffic.title">Traffic &amp; App Usage</h1>
+                <p data-i18n="traffic.subtitle">Real-time throughput, per-app VPN vs Direct totals, active connections, and daily quota cap</p>
+              </div>
+              <div style="display:flex; gap:8px;">
+                <button class="btn danger" id="btn-reset-stats" data-i18n="traffic.reset">Reset Counters</button>
+              </div>
+            </div>
+
+            <div class="grid-4" style="margin-bottom: 16px;">
+              <div class="stat-card">
+                <div class="stat-label" data-i18n="traffic.session_vpn">Session VPN</div>
+                <div class="stat-value ltr-val" id="tr-session-vpn">0 B</div>
+                <div class="stat-sub" id="tr-session-direct">Direct: 0 B</div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-label" data-i18n="traffic.daily_vpn">Today VPN</div>
+                <div class="stat-value ltr-val" id="tr-daily-vpn">0 B</div>
+                <div class="stat-sub" id="tr-daily-direct">Direct: 0 B</div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-label" data-i18n="traffic.all_vpn">All-Time VPN</div>
+                <div class="stat-value ltr-val" id="tr-all-vpn">0 B</div>
+                <div class="stat-sub" id="tr-all-direct">Direct: 0 B</div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-label" data-i18n="traffic.active_conns">Active Connections</div>
+                <div class="stat-value ltr-val" id="tr-conn-count">0</div>
+                <div class="stat-sub" id="tr-quota-status" data-i18n="traffic.quota_off">Quota cap off</div>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="card">
+                <div class="card-title" data-i18n="traffic.live_graph">Live Speed Graph</div>
+                <canvas class="chart-canvas" id="traffic-chart"></canvas>
+              </div>
+              <div class="card">
+                <div class="card-title" data-i18n="traffic.quota.title">Daily VPN Data Quota Cap</div>
+                <div class="toggle-row">
+                  <div class="toggle-info">
+                    <strong data-i18n="traffic.quota.enable">Enable Quota Cap</strong>
+                    <span data-i18n="traffic.quota.enable_desc">Track daily VPN usage against a GB threshold</span>
+                  </div>
+                  <label class="switch"><input type="checkbox" id="quota-enabled" /><span class="slider"></span></label>
+                </div>
+                <div class="toggle-row">
+                  <div class="toggle-info">
+                    <strong data-i18n="traffic.quota.auto">Auto-Disconnect at Cap</strong>
+                    <span data-i18n="traffic.quota.auto_desc">Stop sing-box automatically when daily VPN usage hits cap</span>
+                  </div>
+                  <label class="switch"><input type="checkbox" id="quota-auto" /><span class="slider"></span></label>
+                </div>
+                <div class="form-row" style="margin-top: 12px;">
+                  <div class="field">
+                    <label data-i18n="traffic.quota.gb">Daily Cap (GB)</label>
+                    <input type="number" id="quota-gb" min="0.5" step="0.5" value="50" />
+                  </div>
+                  <button class="btn primary" id="btn-save-quota" data-i18n="traffic.quota.save">Save Quota</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="card">
+                <div class="card-title" data-i18n="traffic.app_usage">Per-App Data Usage (All-Time)</div>
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th data-i18n="traffic.col.app">Application</th>
+                        <th data-i18n="traffic.col.vpn_down">VPN Down</th>
+                        <th data-i18n="traffic.col.vpn_up">VPN Up</th>
+                        <th data-i18n="traffic.col.direct">Direct</th>
+                      </tr>
+                    </thead>
+                    <tbody id="app-usage-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-title">
+                  <span data-i18n="traffic.live_conns">Live Active Connections</span>
+                  <button class="btn sm danger" id="btn-close-all-conns" data-i18n="traffic.close_all">Close All</button>
+                </div>
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th data-i18n="traffic.col.app">App</th>
+                        <th data-i18n="traffic.col.dest">Destination</th>
+                        <th data-i18n="traffic.col.route">Route</th>
+                        <th data-i18n="traffic.col.data">Data</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody id="conns-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 4b. BANDWIDTH LIMITER -->
+          <div class="tools-pane hidden" id="tool-limiter">
+            <div class="page-header">
+              <div>
+                <h1 style="font-size:17px;" data-i18n="limiter.title">Bandwidth Limiter — Global &amp; Per-App Speed Caps</h1>
+                <p data-i18n="limiter.subtitle">Cap total VPN tunnel speed or throttle individual apps via local SOCKS5 relays</p>
+              </div>
+              <button class="btn primary" id="btn-limiter-apply" data-i18n="limiter.apply">Apply &amp; Reconnect</button>
+            </div>
+
+            <div class="card">
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <strong data-i18n="limiter.enable_mod">Enable Bandwidth Limiter Module</strong>
+                  <span data-i18n="limiter.enable_mod_desc">When disabled, both global and per-app speed caps are bypassed on connect</span>
+                </div>
+                <label class="switch"><input type="checkbox" id="lim-enabled" /><span class="slider"></span></label>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span data-i18n="limiter.global_title">Global Tunnel Speed Cap (All VPN Apps)</span>
+                <span id="lim-global-status"><span class="pill" data-i18n="common.off">Off</span></span>
+              </div>
+              <div class="toggle-row" style="padding-top:0;">
+                <div class="toggle-info">
+                  <strong data-i18n="limiter.global_cap">Cap Total VPN Tunnel Bandwidth</strong>
+                  <span data-i18n="limiter.global_cap_desc">Limits combined TCP download &amp; upload across all VPN apps</span>
+                </div>
+                <label class="switch"><input type="checkbox" id="lim-global-enabled" /><span class="slider"></span></label>
+              </div>
+              <div class="form-row" style="margin-top: 12px;">
+                <div class="field" style="flex:0.8;">
+                  <label data-i18n="limiter.down_cap">Download Cap</label>
+                  <input type="number" id="lim-global-down" min="0.1" step="0.5" value="25" />
+                </div>
+                <div class="field" style="flex:0.8;">
+                  <label data-i18n="limiter.up_cap">Upload Cap</label>
+                  <input type="number" id="lim-global-up" min="0.1" step="0.5" value="25" />
+                </div>
+                <div class="field" style="flex:0.6;">
+                  <label data-i18n="limiter.unit">Unit</label>
+                  <select id="lim-global-unit">
+                    <option value="Mbps">Mbps</option>
+                    <option value="MB/s">MB/s</option>
+                  </select>
+                </div>
+                <button class="btn primary" id="btn-lim-global-save" data-i18n="limiter.save_global">Save Global Cap</button>
+              </div>
+              <div class="filter-pills" style="margin-top: 10px; margin-bottom: 0;">
+                <button class="filter-pill ltr-val" data-lim-global-preset="5">5 Mbps</button>
+                <button class="filter-pill ltr-val" data-lim-global-preset="10">10 Mbps</button>
+                <button class="filter-pill ltr-val" data-lim-global-preset="20">20 Mbps</button>
+                <button class="filter-pill ltr-val" data-lim-global-preset="25">25 Mbps</button>
+                <button class="filter-pill ltr-val" data-lim-global-preset="28">28 Mbps</button>
+                <button class="filter-pill ltr-val" data-lim-global-preset="50">50 Mbps</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span data-i18n="limiter.app_title">Add / Update App Speed Limit</span>
+                <button class="btn sm" id="btn-pick-running-limiter" data-i18n="split.app.pick">Pick Running App</button>
+              </div>
+              <div class="form-row">
+                <div class="field" style="flex:1.4;">
+                  <label data-i18n="split.app.exe">Executable Name</label>
+                  <input type="text" id="lim-exe" dir="ltr" data-i18n-placeholder="split.app.ph" placeholder="e.g. chrome.exe, vlc.exe" />
+                </div>
+                <div class="field" style="flex:0.7;">
+                  <label data-i18n="limiter.limit">Limit</label>
+                  <input type="number" id="lim-rate" min="0.1" step="0.5" value="5" />
+                </div>
+                <div class="field" style="flex:0.6;">
+                  <label data-i18n="limiter.unit">Unit</label>
+                  <select id="lim-unit">
+                    <option value="Mbps">Mbps</option>
+                    <option value="MB/s">MB/s</option>
+                  </select>
+                </div>
+                <button class="btn primary" id="btn-lim-add" data-i18n="limiter.save_limit">Save Limit</button>
+              </div>
+              <div class="filter-pills" style="margin-top: 10px;">
+                <button class="filter-pill ltr-val" data-lim-preset="1">1 Mbps</button>
+                <button class="filter-pill ltr-val" data-lim-preset="2">2 Mbps</button>
+                <button class="filter-pill ltr-val" data-lim-preset="5">5 Mbps</button>
+                <button class="filter-pill ltr-val" data-lim-preset="10">10 Mbps</button>
+                <button class="filter-pill ltr-val" data-lim-preset="20">20 Mbps</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title" data-i18n="limiter.active_title">Active App Limits</div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th data-i18n="split.col.on">On</th>
+                      <th data-i18n="traffic.col.app">Application</th>
+                      <th data-i18n="limiter.col.cap">Speed Cap</th>
+                      <th data-i18n="limiter.col.relay">Relay Status</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody id="lim-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- 4c. LAN PROXY SHARING -->
+          <div class="tools-pane hidden" id="tool-lan">
+            <div class="page-header">
+              <div>
+                <h1 style="font-size:17px;" data-i18n="lan.title">LAN Proxy Sharing</h1>
+                <p data-i18n="lan.subtitle">Share your VPN tunnel with phones, consoles, Smart TVs, and other PCs on your local network</p>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="card">
+                <div class="card-title" data-i18n="lan.gw_title">Gateway Settings</div>
+                <div class="toggle-row">
+                  <div class="toggle-info">
+                    <strong data-i18n="lan.enable">Allow LAN Devices to Connect</strong>
+                    <span data-i18n="lan.enable_desc">Opens HTTP &amp; SOCKS5 gateway on 0.0.0.0 when VPN is connected</span>
+                  </div>
+                  <label class="switch"><input type="checkbox" id="lan-enabled" /><span class="slider"></span></label>
+                </div>
+                <div class="form-row" style="margin-top: 12px;">
+                  <div class="field">
+                    <label data-i18n="lan.port">Listen Port (1024-65535)</label>
+                    <input type="number" id="lan-port" min="1024" max="65535" value="2080" />
+                  </div>
+                  <button class="btn primary" id="btn-lan-save" data-i18n="lan.save">Save &amp; Apply</button>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-title" data-i18n="lan.info_title">Connection Info for Other Devices</div>
+                <div id="lan-status-badge" style="margin-bottom: 10px;"></div>
+                <div id="lan-endpoints" style="display:flex; flex-direction:column; gap:8px;"></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title" data-i18n="lan.devices_title">Connected LAN Devices</div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th data-i18n="lan.col.ip">IP Address</th>
+                      <th data-i18n="lan.col.alias">Alias</th>
+                      <th data-i18n="lan.col.conns">Active Conns</th>
+                      <th data-i18n="lan.col.du">Down / Up</th>
+                      <th data-i18n="lan.col.status">Status</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody id="lan-clients-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- 4d. KILL SWITCH -->
+          <div class="tools-pane hidden" id="tool-killswitch">
+            <div class="page-header">
+              <div>
+                <h1 style="font-size:17px;" data-i18n="ks.title">Kill Switch (Windows WFP)</h1>
+                <p data-i18n="ks.subtitle">Blocks outbound connections outside the VPN tunnel using a crash-safe dynamic WFP session</p>
+              </div>
+              <button class="btn" id="btn-ks-test" data-i18n="ks.test">Test WFP Engine</button>
+            </div>
+
+            <div class="card">
+              <div id="ks-badge" style="margin-bottom: 12px;"></div>
+              <div class="admin-banner hidden" id="ks-split-warn" style="border-radius:8px; margin-bottom:12px;">
+                <span data-i18n="ks.split_warn">Split Tunneling is not in Global mode. Armed WFP Kill Switch blocks bypassed apps outside TUN — switch Split Tunnel to Global or disable Kill Switch.</span>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <strong data-i18n="ks.enable">Enable Dynamic WFP Kill Switch</strong>
+                  <span data-i18n="ks.enable_desc">Automatically arms when VPN connects and disarms on disconnect or app exit/crash (zero risk of permanent lockout)</span>
+                </div>
+                <label class="switch"><input type="checkbox" id="ks-enabled" /><span class="slider"></span></label>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <strong data-i18n="ks.allow_lan">Allow Local Network (LAN) Traffic</strong>
+                  <span data-i18n="ks.allow_lan_desc">Permit 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, and mDNS (224.0.0.0/4) while Kill Switch is armed</span>
+                </div>
+                <label class="switch"><input type="checkbox" id="ks-allow-lan" checked /><span class="slider"></span></label>
+              </div>
+            </div>
+          </div>
+
+          <!-- 4e. AI ASSISTANT -->
+          <div class="tools-pane hidden" id="tool-ai">
+            <div class="page-header">
+              <div>
+                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                  <h1 style="font-size:17px;" data-i18n="ai.title">AI Assistant</h1>
+                  <span class="pill" id="ai-status-pill" data-i18n="ai.endpoint_needed">Endpoint Needed</span>
+                  <span class="pill accent mono ltr-val hidden" id="ai-model-pill"></span>
+                </div>
+                <p data-i18n="ai.subtitle">Full-access ModBox VPN assistant — inspect configs &amp; logs, tune settings, or route sites &amp; apps</p>
+              </div>
+              <div style="display:flex; gap:8px;">
+                <button class="btn" id="btn-ai-toggle-config" data-i18n="ai.endpoint_settings">Endpoint Settings</button>
+                <button class="btn danger" id="btn-ai-clear" data-i18n="ai.clear_chat">Clear Chat</button>
+              </div>
+            </div>
+
+            <div class="card ai-config-card hidden" id="ai-config-card">
+              <div class="card-title">
+                <span data-i18n="ai.cfg_title">Custom AI Endpoint Configuration</span>
+                <span class="field-hint" data-i18n="ai.cfg_hint">Supports OpenAI, Anthropic, Gemini, OpenRouter, DeepSeek, Groq, Ollama, LM Studio, or any custom proxy</span>
+              </div>
+
+              <div class="form-row" style="margin-bottom:10px;">
+                <div class="field" style="flex:0.75; min-width:170px;">
+                  <label data-i18n="ai.api_format">API Format</label>
+                  <select id="ai-format">
+                    <option value="openai">OpenAI Compatible (/v1/chat/completions)</option>
+                    <option value="anthropic">Anthropic (/v1/messages)</option>
+                    <option value="gemini">Google Gemini (:generateContent)</option>
+                  </select>
+                </div>
+                <div class="field" style="flex:1.8;">
+                  <label data-i18n="ai.base_url">Endpoint Base URL</label>
+                  <input type="text" id="ai-endpoint" dir="ltr" placeholder="https://api.openai.com/v1 or http://localhost:11434/v1" />
+                </div>
+              </div>
+
+              <div class="form-row" style="margin-bottom:10px;">
+                <div class="field" style="flex:1.15;">
+                  <label data-i18n="ai.api_key">API Key (leave blank for local Ollama / LM Studio)</label>
+                  <div style="display:flex; gap:6px;">
+                    <input type="password" id="ai-api-key" dir="ltr" placeholder="sk-..." autocomplete="off" />
+                    <button class="btn sm" type="button" id="btn-ai-key-vis" data-i18n="common.show">Show</button>
+                  </div>
+                </div>
+                <div class="field" style="flex:1.25;">
+                  <label data-i18n="ai.model_id">Model ID</label>
+                  <div style="display:flex; gap:6px;">
+                    <input type="text" id="ai-model" dir="ltr" list="ai-models-datalist" placeholder="gpt-4o-mini, claude-sonnet-4-20250514, gemini-2.5-flash..." />
+                    <datalist id="ai-models-datalist"></datalist>
+                    <button class="btn sm" type="button" id="btn-ai-fetch-models" data-i18n="ai.fetch_models">Fetch Models</button>
+                  </div>
+                </div>
+                <div class="field hidden" id="ai-model-picker-wrap" style="flex:0.9; min-width:165px;">
+                  <label data-i18n="ai.avail_models">Available Models</label>
+                  <select id="ai-model-picker"></select>
+                </div>
+              </div>
+
+              <div class="form-row" style="margin-bottom:10px;">
+                <div class="field" style="max-width:150px;">
+                  <label data-i18n="ai.temp">Temperature (0.0 – 2.0)</label>
+                  <input type="number" id="ai-temp" min="0" max="2" step="0.1" value="0.3" />
+                </div>
+                <div class="field" style="max-width:170px;">
+                  <label data-i18n="ai.max_tokens">Max Tokens</label>
+                  <input type="number" id="ai-max-tokens" min="64" max="32768" step="128" value="2048" />
+                </div>
+                <div class="field" style="max-width:160px;">
+                  <label data-i18n="ai.timeout">Timeout (sec)</label>
+                  <input type="number" id="ai-timeout" min="5" max="300" step="5" value="90" />
+                </div>
+              </div>
+
+              <details class="editor-section" style="margin-bottom:12px;">
+                <summary>
+                  <span class="editor-section-title" data-i18n="ai.extra_hdrs">Extra Headers &amp; Custom System Instructions</span>
+                  <span class="field-hint" data-i18n="ai.optional">Optional</span>
+                </summary>
+                <div class="field">
+                  <label data-i18n="ai.extra_hdrs_label">Extra HTTP Headers (JSON object)</label>
+                  <textarea id="ai-headers" dir="ltr" rows="2" placeholder="{&quot;HTTP-Referer&quot;: &quot;https://modbox.local&quot;}"></textarea>
+                </div>
+                <div class="field">
+                  <label data-i18n="ai.sys_prompt_label">Custom System Instructions</label>
+                  <textarea id="ai-system-prompt" rows="2"></textarea>
+                </div>
+              </details>
+
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                <span id="ai-test-result" class="field-hint"></span>
+                <div style="display:flex; gap:8px;">
+                  <button class="btn" id="btn-ai-test" data-i18n="ai.test_conn">Test Connection</button>
+                  <button class="btn primary" id="btn-ai-save" data-i18n="ai.save_ep">Save Endpoint</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card ai-chat-card">
+              <div class="ai-messages" id="ai-messages"></div>
+              <div class="ai-composer">
+                <textarea id="ai-input" rows="2" data-i18n-placeholder="ai.input_ph" placeholder="Ask ModBox AI to inspect logs, tune settings, or route a website/app..."></textarea>
+                <button class="btn primary ai-send-btn" id="btn-ai-send" data-i18n="common.send">Send</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. SETTINGS (GENERAL/LANGUAGE + WINDOWS + ENGINE + UPDATES + DIAGNOSTICS/LOGS) -->
+        <section class="tab-panel" id="tab-settings">
+          <div class="page-header">
+            <div>
+              <h1 data-i18n="settings.title">Settings</h1>
+              <p data-i18n="settings.subtitle">Language, theme, Windows startup, engine routing, updates, and diagnostics</p>
+            </div>
+          </div>
+
+          <div class="sub-tabs" id="settings-subtabs">
+            <button class="btn primary sm" data-set-tab="set-general" data-i18n="settings.general">General &amp; Language</button>
+            <button class="btn sm" data-set-tab="set-windows" data-i18n="settings.windows">Windows &amp; Startup</button>
+            <button class="btn sm" data-set-tab="set-engine" data-i18n="settings.engine">Engine &amp; Routing</button>
+            <button class="btn sm" data-set-tab="set-updates" data-i18n="settings.updates">Updates</button>
+            <button class="btn sm" data-set-tab="set-logs" data-i18n="settings.logs">Diagnostics &amp; Logs</button>
+          </div>
+
+          <!-- 5a. General, Language (EN/AR + RTL), Theme & About -->
+          <div class="settings-pane" id="set-general">
+            <div class="card">
+              <div class="card-title">
+                <span data-i18n="settings.lang.title">Language &amp; Region</span>
+                <span class="pill accent" id="lang-active-badge">English</span>
+              </div>
+              <p style="font-size:12.5px; color:var(--text-muted); margin-bottom:12px;" data-i18n="settings.lang.desc">
+                Automatically follows your Windows display language, or choose English / Arabic manually.
+              </p>
+              <div class="lang-pills" id="lang-selector">
+                <button type="button" class="lang-card" data-lang-pick="auto">
+                  <strong data-i18n="settings.lang.auto">System Default (Auto)</strong>
+                  <span>Windows / OS Locale</span>
+                </button>
+                <button type="button" class="lang-card" data-lang-pick="en">
+                  <strong data-i18n="settings.lang.en">English (LTR)</strong>
+                  <span>English interface</span>
+                </button>
+                <button type="button" class="lang-card" data-lang-pick="ar">
+                  <strong data-i18n="settings.lang.ar">العربية (RTL)</strong>
+                  <span>واجهة عربية كاملة</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title" data-i18n="settings.theme.title">Appearance &amp; Theme</div>
+              <div class="grid-4" id="theme-grid">
+                <div class="mode-card" data-theme-pick="obsidian-gold">
+                  <h4 data-i18n="settings.theme.obsidian_name">Obsidian Gold</h4>
+                  <p data-i18n="settings.theme.obsidian_desc">Warm gold accent on deep dark</p>
+                </div>
+                <div class="mode-card" data-theme-pick="emerald-velvet">
+                  <h4 data-i18n="settings.theme.emerald_name">Emerald Velvet</h4>
+                  <p data-i18n="settings.theme.emerald_desc">Crisp emerald green accent</p>
+                </div>
+                <div class="mode-card" data-theme-pick="midnight-sapphire">
+                  <h4 data-i18n="settings.theme.sapphire_name">Midnight Sapphire</h4>
+                  <p data-i18n="settings.theme.sapphire_desc">Cool sky blue accent</p>
+                </div>
+                <div class="mode-card" data-theme-pick="crimson-ruby">
+                  <h4 data-i18n="settings.theme.ruby_name">Crimson Ruby</h4>
+                  <p data-i18n="settings.theme.ruby_desc">Bold crimson accent</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">
+                <span data-i18n="settings.about.title">About ModBox VPN</span>
+                <button class="btn sm danger" id="btn-quit-app" data-i18n="win.quit">Exit ModBox VPN Completely</button>
+              </div>
+              <div class="about-grid">
+                <div class="stat-card">
+                  <div class="stat-label" data-i18n="settings.about.version">App Version</div>
+                  <div class="stat-value mono ltr-val" id="about-app-ver" style="font-size:15px;">v1.3.0</div>
+                </div>
+                <div class="stat-card">
+                  <div class="stat-label" data-i18n="settings.about.core">Core Engine</div>
+                  <div class="stat-value mono ltr-val" id="about-core-ver" style="font-size:15px;">sing-box</div>
+                </div>
+                <div class="stat-card">
+                  <div class="stat-label" data-i18n="settings.about.updates">Release Channel</div>
+                  <div class="stat-value" style="font-size:15px;" data-i18n="settings.about.github">GitHub Releases</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 5b. Windows Integration -->
+          <div class="card settings-pane hidden" id="set-windows">
+            <div class="card-title">
+              <span data-i18n="win.title">Windows Integration</span>
+              <button class="btn sm" id="btn-win-relaunch" data-i18n="admin.relaunch">Restart as Administrator</button>
+            </div>
+            <div id="win-settings-body">
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <strong data-i18n="win.autostart">Launch on Windows Startup</strong>
+                  <span data-i18n="win.autostart_desc">Registers Task Scheduler entry (ModBoxVPN_AutoStart)</span>
+                </div>
+                <label class="switch"><input type="checkbox" id="win-autostart" /><span class="slider"></span></label>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <strong data-i18n="win.start_min">Start Minimized to System Tray</strong>
+                  <span data-i18n="win.start_min_desc">Adds --minimized to startup task</span>
+                </div>
+                <label class="switch"><input type="checkbox" id="win-start-min" /><span class="slider"></span></label>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <strong data-i18n="win.autoconnect">Auto-Connect on Launch</strong>
+                  <span data-i18n="win.autoconnect_desc">Automatically connects to the selected server on startup</span>
+                </div>
+                <label class="switch"><input type="checkbox" id="win-autoconnect" /><span class="slider"></span></label>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <strong data-i18n="win.min_tray">Minimize to System Tray on Close</strong>
+                  <span data-i18n="win.min_tray_desc">Keep running in tray instead of exiting when clicking X</span>
+                </div>
+                <label class="switch"><input type="checkbox" id="win-min-tray" /><span class="slider"></span></label>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <strong data-i18n="win.prevent_sleep">Prevent Sleep While Connected</strong>
+                  <span data-i18n="win.prevent_sleep_desc">Keeps Windows awake during active VPN sessions</span>
+                </div>
+                <label class="switch"><input type="checkbox" id="win-prevent-sleep" /><span class="slider"></span></label>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <strong data-i18n="win.smhnr">Disable Smart Multi-Homed DNS (DNS Leak Guard)</strong>
+                  <span id="win-smhnr-desc" data-i18n="win.smhnr_desc_off">Applied temporarily during active VPN sessions and restored automatically on disconnect</span>
+                </div>
+                <label class="switch"><input type="checkbox" id="win-disable-smhnr" /><span class="slider"></span></label>
+              </div>
+              <div style="margin-top:14px; display:flex; justify-content:flex-end;">
+                <button class="btn primary" id="btn-win-save" data-i18n="win.save">Save Windows Settings</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 5c. Advanced Engine Settings -->
+          <div class="card settings-pane hidden" id="set-engine">
+            <div class="card-title">
+              <span data-i18n="eng.title">Advanced Engine &amp; Routing Settings</span>
+              <div style="display:flex; gap:8px;">
+                <button class="btn sm" id="btn-engine-reset" data-i18n="eng.reset">Reset to Fast Defaults</button>
+                <button class="btn sm primary" id="btn-engine-save" data-i18n="eng.save">Save Engine Settings</button>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div>
+                <div class="toggle-row">
+                  <div class="toggle-info"><strong data-i18n="eng.tun">TUN Mode</strong><span data-i18n="eng.tun_desc">System-wide virtual adapter (requires Admin)</span></div>
+                  <label class="switch"><input type="checkbox" id="eng-tun-enabled" /><span class="slider"></span></label>
+                </div>
+                <div class="toggle-row">
+                  <div class="toggle-info"><strong data-i18n="eng.quic">Block QUIC (UDP 443)</strong><span data-i18n="eng.quic_desc">Forces browsers to use fast HTTP/2 over TCP</span></div>
+                  <label class="switch"><input type="checkbox" id="eng-block-quic" /><span class="slider"></span></label>
+                </div>
+                <div class="toggle-row">
+                  <div class="toggle-info"><strong data-i18n="eng.ipv6">Block IPv6 Traffic</strong><span data-i18n="eng.ipv6_desc">Drops IPv6 leaks &amp; stalls on IPv4-only nodes</span></div>
+                  <label class="switch"><input type="checkbox" id="eng-block-ipv6" /><span class="slider"></span></label>
+                </div>
+                <div class="toggle-row">
+                  <div class="toggle-info"><strong data-i18n="eng.leak_guard">Clean Leak Guard (DoT 853 + IPv6 + WebRTC STUN)</strong><span data-i18n="eng.leak_guard_desc">Blocks WebRTC STUN UDP leaks (3478/19302) &amp; enforces IPv4 leak hygiene</span></div>
+                  <label class="switch"><input type="checkbox" id="eng-clean-leak-guard" /><span class="slider"></span></label>
+                </div>
+                <div class="toggle-row">
+                  <div class="toggle-info"><strong data-i18n="eng.strict_route">Auto Route &amp; Strict Route</strong><span data-i18n="eng.strict_route_desc">Capture all IPv4 routes via TUN cleanly</span></div>
+                  <label class="switch"><input type="checkbox" id="eng-strict-route" /><span class="slider"></span></label>
+                </div>
+                <div class="toggle-row">
+                  <div class="toggle-info"><strong data-i18n="eng.einat">Endpoint-Independent NAT</strong><span data-i18n="eng.einat_desc">Better UDP NAT compatibility for calls &amp; realtime apps</span></div>
+                  <label class="switch"><input type="checkbox" id="eng-einat" /><span class="slider"></span></label>
+                </div>
+                <div class="toggle-row">
+                  <div class="toggle-info"><strong data-i18n="eng.bypass_lan">Bypass LAN / RFC1918</strong><span data-i18n="eng.bypass_lan_desc">Keep 192.168.x.x / 10.x.x.x local traffic &amp; mDNS discovery direct</span></div>
+                  <label class="switch"><input type="checkbox" id="eng-bypass-lan" /><span class="slider"></span></label>
+                </div>
+                <div class="toggle-row">
+                  <div class="toggle-info"><strong data-i18n="eng.insecure">Allow Insecure TLS (Skip Cert Verify)</strong><span data-i18n="eng.insecure_desc">Skip x509 verification for self-signed certificates (off by default)</span></div>
+                  <label class="switch"><input type="checkbox" id="eng-allow-insecure-tls" /><span class="slider"></span></label>
+                </div>
+              </div>
+
+              <div style="display:flex; flex-direction:column; gap:10px;">
+                <div class="form-row">
+                  <div class="field">
+                    <label data-i18n="eng.stack">TUN Stack</label>
+                    <select id="eng-stack">
+                      <option value="mixed">mixed</option>
+                      <option value="system">system</option>
+                      <option value="gvisor">gvisor</option>
+                    </select>
+                  </div>
+                  <div class="field" style="flex:0 0 130px; min-width:100px; max-width:130px;">
+                    <label data-i18n="eng.mtu">TUN MTU</label>
+                    <input type="number" id="eng-mtu" min="1280" max="9000" value="1400" />
+                  </div>
+                </div>
+                <div class="form-row">
+                  <div class="field">
+                    <label data-i18n="eng.dns_strategy">DNS Strategy</label>
+                    <select id="eng-dns-strategy">
+                      <option value="ipv4_only">ipv4_only</option>
+                      <option value="prefer_ipv4">prefer_ipv4</option>
+                      <option value="prefer_ipv6">prefer_ipv6</option>
+                      <option value="auto">auto</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label data-i18n="eng.log_level">Log Level</label>
+                    <select id="eng-log-level">
+                      <option value="info">info</option>
+                      <option value="warn">warn</option>
+                      <option value="debug">debug</option>
+                      <option value="error">error</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="field">
+                  <label data-i18n="eng.remote_dns">Remote DNS (via Proxy)</label>
+                  <input type="text" id="eng-remote-dns" dir="ltr" placeholder="https://1.1.1.1/dns-query" />
+                </div>
+                <div class="field">
+                  <label data-i18n="eng.direct_dns">Direct DNS (Bootstrap / Bypassed Sites)</label>
+                  <input type="text" id="eng-direct-dns" dir="ltr" placeholder="https://1.1.1.1/dns-query" />
+                </div>
+                <div class="form-row">
+                  <div class="field">
+                    <label data-i18n="eng.tun_name">TUN Interface Name</label>
+                    <input type="text" id="eng-tun-name" dir="ltr" placeholder="ModBoxVPN" />
+                  </div>
+                  <div class="field">
+                    <label data-i18n="eng.tun_addr">TUN IPv4 Subnet</label>
+                    <input type="text" id="eng-tun-addr" dir="ltr" placeholder="172.19.0.1/30" />
+                  </div>
+                </div>
+                <div class="form-row">
+                  <div class="field">
+                    <label data-i18n="eng.mixed_port">Local Mixed Proxy Port</label>
+                    <input type="number" id="eng-mixed-port" value="12081" />
+                  </div>
+                  <div class="field">
+                    <label data-i18n="eng.clash_port">Clash API Port</label>
+                    <input type="number" id="eng-clash-port" value="19090" />
+                  </div>
+                </div>
+                <div class="field">
+                  <label data-i18n="eng.utls">Global uTLS Fingerprint Override (Optional)</label>
+                  <select id="eng-utls-override">
+                    <option value="">Profile Default</option>
+                    <option value="edge">edge</option>
+                    <option value="firefox">firefox</option>
+                    <option value="safari">safari</option>
+                    <option value="ios">ios</option>
+                    <option value="chrome">chrome</option>
+                    <option value="randomized">randomized</option>
+                    <option value="random">random</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label data-i18n="eng.core_path">Custom sing-box.exe Path (blank = auto-detect)</label>
+                  <input type="text" id="eng-core-path" dir="ltr" placeholder="Auto-detect" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 5d. Updates -->
+          <div class="card settings-pane hidden" id="set-updates">
+            <div class="card-title">
+              <span data-i18n="upd.title">App, Core, Driver &amp; Rule-Set Auto-Updater</span>
+              <div style="display:flex; gap:8px;">
+                <button class="btn sm" id="btn-upd-check" data-i18n="upd.check_now">Check Now</button>
+                <button class="btn sm primary" id="btn-upd-all" data-i18n="upd.update_all">Update Cores &amp; Rules</button>
+              </div>
+            </div>
+            <div id="upd-disabled-msg" class="hidden" style="color:var(--text-muted); font-size:13px;" data-i18n="upd.unavailable">Auto-Updater is unavailable.</div>
+            <div id="upd-body">
+              <div class="grid-2" style="margin-bottom:16px;">
+                <div class="stat-card" style="border-color:rgba(229,184,75,0.4);">
+                  <div class="stat-label" data-i18n="upd.app_title">ModBox VPN App (GitHub Releases)</div>
+                  <div class="stat-value mono ltr-val" id="upd-app-ver" style="font-size:18px;">v1.3.0</div>
+                  <div class="stat-sub" id="upd-app-sub" data-i18n="upd.app_sub_default">Automatic official GitHub Releases</div>
+                  <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">
+                    <button class="btn sm primary" id="btn-upd-app" data-i18n="upd.app_btn">Check &amp; Update App</button>
+                  </div>
+                </div>
+                <div class="stat-card">
+                  <div class="stat-label" data-i18n="upd.core_title">sing-box Core</div>
+                  <div class="stat-value mono ltr-val" id="upd-core-ver" style="font-size:18px;">--</div>
+                  <div class="stat-sub" id="upd-core-sub">--</div>
+                  <div style="margin-top:10px;"><button class="btn sm" id="btn-upd-core" data-i18n="upd.core_btn">Update Core</button></div>
+                </div>
+                <div class="stat-card">
+                  <div class="stat-label" data-i18n="upd.wintun_title">Wintun Driver</div>
+                  <div class="stat-value mono ltr-val" id="upd-wintun-ver" style="font-size:18px;">--</div>
+                  <div class="stat-sub" id="upd-wintun-sub">--</div>
+                  <div style="margin-top:10px;"><button class="btn sm" id="btn-upd-wintun" data-i18n="upd.wintun_btn">Update Wintun</button></div>
+                </div>
+                <div class="stat-card">
+                  <div class="stat-label" data-i18n="upd.rs_title">Cached Rule-Sets (.srs)</div>
+                  <div class="stat-value mono ltr-val" id="upd-rs-count" style="font-size:18px;">0</div>
+                  <div class="stat-sub" id="upd-rs-sub">--</div>
+                  <div style="margin-top:10px;"><button class="btn sm" id="btn-upd-rulesets" data-i18n="upd.rs_btn">Refresh Rule-Sets</button></div>
+                </div>
+              </div>
+
+              <div class="toggle-row">
+                <div class="toggle-info"><strong data-i18n="upd.auto_check">Automatic Background Checks</strong><span data-i18n="upd.auto_check_desc">Periodically checks official GitHub Releases, SagerNet &amp; Wintun</span></div>
+                <label class="switch"><input type="checkbox" id="upd-auto-check" /><span class="slider"></span></label>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info"><strong data-i18n="upd.auto_core">Auto-Update sing-box Core</strong><span data-i18n="upd.auto_core_desc">Automatically downloads, verifies, and swaps new official sing-box releases</span></div>
+                <label class="switch"><input type="checkbox" id="upd-auto-core" /><span class="slider"></span></label>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info"><strong data-i18n="upd.auto_wintun">Auto-Update Wintun Driver</strong><span data-i18n="upd.auto_wintun_desc">Automatically updates wintun.dll when a newer official release arrives</span></div>
+                <label class="switch"><input type="checkbox" id="upd-auto-wintun" /><span class="slider"></span></label>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info"><strong data-i18n="upd.auto_rs">Auto-Refresh Rule-Sets (.srs)</strong><span data-i18n="upd.auto_rs_desc">Keeps geosite/geoip binary lists fresh from SagerNet automatically</span></div>
+                <label class="switch"><input type="checkbox" id="upd-auto-rulesets" /><span class="slider"></span></label>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info"><strong data-i18n="upd.prerelease">Include sing-box Pre-releases</strong><span data-i18n="upd.prerelease_desc">Opt into beta/rc builds instead of stable releases only</span></div>
+                <label class="switch"><input type="checkbox" id="upd-prerelease" /><span class="slider"></span></label>
+              </div>
+
+              <div class="form-row" style="margin-top:12px;">
+                <div class="field" style="max-width:220px;">
+                  <label data-i18n="upd.interval">Check Interval</label>
+                  <select id="upd-interval">
+                    <option value="6" data-i18n="upd.interval_6">Every 6 hours</option>
+                    <option value="12" data-i18n="upd.interval_12">Every 12 hours</option>
+                    <option value="24" data-i18n="upd.interval_24">Every 24 hours (Recommended)</option>
+                    <option value="72" data-i18n="upd.interval_72">Every 3 days</option>
+                    <option value="168" data-i18n="upd.interval_168">Weekly</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label data-i18n="upd.manifest_url">App Release Manifest URL (GitHub Releases)</label>
+                  <input type="text" id="upd-app-url" dir="ltr" placeholder="https://github.com/modbox-vpn/releases/latest/download/manifest.json" />
+                </div>
+              </div>
+              <div style="margin-top:14px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                <span id="upd-last-check" style="font-size:12px; color:var(--text-muted);">--</span>
+                <div style="display:flex; gap:8px;">
+                  <button class="btn primary" id="btn-upd-save" data-i18n="upd.save">Save Update Settings</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 5e. Subtle Diagnostics & Logs Drawer -->
+          <div class="card settings-pane hidden" id="set-logs">
+            <div class="card-title">
+              <div>
+                <div data-i18n="logs.title">Diagnostics &amp; Logs</div>
+                <div style="font-size:11.5px; color:var(--text-muted); font-weight:400; margin-top:2px;" data-i18n="logs.subtitle">Real-time core &amp; module diagnostics (loaded only while viewing this panel)</div>
+              </div>
+              <div style="display:flex; gap:8px;">
+                <button class="btn sm" id="btn-logs-export" data-i18n="logs.export">Export .log</button>
+                <button class="btn sm danger" id="btn-logs-clear" data-i18n="common.clear">Clear</button>
+              </div>
+            </div>
+
+            <div class="form-row" style="margin-bottom: 10px; align-items:center;">
+              <div class="filter-pills" id="log-filters" style="margin-bottom:0; flex:1;">
+                <button class="filter-pill active" data-log-cat="All" data-i18n="logs.cat.all">All</button>
+                <button class="filter-pill" data-log-cat="DNS">DNS</button>
+                <button class="filter-pill" data-log-cat="TUN">TUN</button>
+                <button class="filter-pill" data-log-cat="Proxy">Proxy</button>
+                <button class="filter-pill" data-log-cat="LAN">LAN</button>
+                <button class="filter-pill" data-log-cat="Limiter">Limiter</button>
+                <button class="filter-pill" data-log-cat="KillSwitch">KillSwitch</button>
+                <button class="filter-pill" data-log-cat="Errors" data-i18n="logs.cat.errors">Errors</button>
+                <button class="filter-pill" data-log-cat="System" data-i18n="logs.cat.system">System</button>
+              </div>
+              <input type="text" id="log-search" data-i18n-placeholder="logs.search_ph" placeholder="Filter text..." style="max-width:200px;" />
+              <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text-muted); cursor:pointer;">
+                <input type="checkbox" id="log-autoscroll" checked /> <span data-i18n="logs.autoscroll">Auto-scroll</span>
+              </label>
+            </div>
+            <div class="log-box" id="log-box"></div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- 1-Click Quick Import Modal (accessible directly from Home) -->
+  <div class="modal-backdrop" id="modal-quick-import">
+    <div class="modal" style="max-width:560px;">
+      <div class="modal-head">
+        <span data-i18n="import_modal.title">Import Config or Link</span>
+        <button class="btn sm icon-btn" onclick="closeModal('modal-quick-import')" data-i18n-aria="common.close" aria-label="Close"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+      </div>
+      <div class="modal-body" style="display:flex; flex-direction:column; gap:12px;">
+        <p style="font-size:12.5px; color:var(--text-muted); line-height:1.5;" data-i18n="import_modal.desc">Paste one or more share links (vless://, vmess://, trojan://, ss://, hy2://, tuic://, wg://, ssh://), Base64 subscriptions, WireGuard .conf, or JSON.</p>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button class="btn sm primary" id="btn-qi-paste" type="button" data-i18n="import_modal.paste">Paste from Clipboard</button>
+          <button class="btn sm" id="btn-qi-file" type="button" data-i18n="import_modal.file">Import .conf File</button>
+          <button class="btn sm" id="btn-qi-manual" type="button" data-i18n="import_modal.manual">Add Manually</button>
+        </div>
+        <textarea id="qi-textarea" dir="ltr" rows="6" data-i18n-placeholder="servers.import_ph" placeholder="Paste one or more vless://, vmess://, trojan://, ss://, hy2://, tuic://, wg://, ssh:// links..."></textarea>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" type="button" onclick="closeModal('modal-quick-import')" data-i18n="common.cancel">Cancel</button>
+        <button class="btn primary" type="button" id="btn-qi-submit" data-i18n="import_modal.submit">Import &amp; Select</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full GUI / Raw JSON Server Editor Modal -->
+  <div class="modal-backdrop" id="modal-server">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <span id="modal-server-title" data-i18n="modal.server.title">Server Config Editor</span>
+        <button class="btn sm icon-btn" onclick="closeModal('modal-server')" data-i18n-aria="common.close" aria-label="Close"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="ms-id" />
+        <div class="sub-tabs">
+          <button class="btn sm primary" id="ms-tab-form" data-i18n="modal.server.gui_tab">GUI Editor (All Settings)</button>
+          <button class="btn sm" id="ms-tab-json" data-i18n="modal.server.json_tab">Raw sing-box JSON</button>
+        </div>
+
+        <div id="ms-pane-form" style="display:flex; flex-direction:column; gap:12px;">
+          <div class="editor-section">
+            <div class="editor-section-title">Server &amp; Protocol</div>
+            <div class="form-row">
+              <div class="field" style="flex:1.5;"><label>Remarks / Display Name</label><input type="text" id="ms-name" placeholder="My Server" /></div>
+              <div class="field" style="max-width:170px;">
+                <label>Protocol</label>
+                <select id="ms-proto">
+                  <option value="vless">VLESS</option>
+                  <option value="vmess">VMess</option>
+                  <option value="trojan">Trojan</option>
+                  <option value="shadowsocks">Shadowsocks</option>
+                  <option value="hysteria2">Hysteria2</option>
+                  <option value="tuic">TUIC</option>
+                  <option value="wireguard">WireGuard</option>
+                  <option value="ssh">SSH</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="field" style="flex:1.6;"><label>Server Address (Domain or IP)</label><input type="text" id="ms-server" dir="ltr" placeholder="example.com or 1.2.3.4" /></div>
+              <div class="field" style="flex:0 0 120px; min-width:95px; max-width:120px;"><label>Port</label><input type="number" id="ms-port" min="1" max="65535" value="443" /></div>
+            </div>
+          </div>
+
+          <div class="editor-section" id="ms-sec-creds">
+            <div class="editor-section-title">Authentication &amp; Protocol Options</div>
+
+            <div class="form-row" id="ms-row-uuid">
+              <div class="field" style="flex:1.8;">
+                <label>User ID (UUID)</label>
+                <div style="display:flex; gap:6px;">
+                  <input type="text" id="ms-uuid" dir="ltr" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" />
+                  <button class="btn sm" type="button" id="btn-ms-gen-uuid" title="Generate random UUID">Gen</button>
+                </div>
+              </div>
+              <div class="field" id="ms-wrap-flow" style="max-width:210px;">
+                <label>Flow (VLESS)</label>
+                <select id="ms-flow">
+                  <option value="">None</option>
+                  <option value="xtls-rprx-vision">xtls-rprx-vision</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row hidden" id="ms-row-password">
+              <div class="field" style="flex:1.5;"><label>Password</label><input type="text" id="ms-password" dir="ltr" placeholder="Server password" /></div>
+              <div class="field hidden" id="ms-wrap-ss-method" style="max-width:240px;">
+                <label>Encryption Method</label>
+                <select id="ms-ss-method">
+                  <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm</option>
+                  <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm</option>
+                  <option value="2022-blake3-chacha20-poly1305">2022-blake3-chacha20-poly1305</option>
+                  <option value="aes-256-gcm" selected>aes-256-gcm</option>
+                  <option value="aes-128-gcm">aes-128-gcm</option>
+                  <option value="chacha20-ietf-poly1305">chacha20-ietf-poly1305</option>
+                  <option value="none">none</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row hidden" id="ms-row-vmess">
+              <div class="field">
+                <label>Security / Cipher</label>
+                <select id="ms-vmess-security">
+                  <option value="auto">auto</option>
+                  <option value="aes-128-gcm">aes-128-gcm</option>
+                  <option value="chacha20-poly1305">chacha20-poly1305</option>
+                  <option value="none">none</option>
+                  <option value="zero">zero</option>
+                </select>
+              </div>
+              <div class="field" style="max-width:120px;"><label>Alter ID</label><input type="number" id="ms-alter-id" min="0" value="0" /></div>
+            </div>
+
+            <div class="form-row" id="ms-row-pkt">
+              <div class="field" style="max-width:220px;">
+                <label>Packet Encoding (UDP)</label>
+                <select id="ms-packet-encoding">
+                  <option value="">Default</option>
+                  <option value="xudp">xudp</option>
+                  <option value="packetaddr">packetaddr</option>
+                </select>
+              </div>
+              <div class="check-row hidden" id="ms-vmess-flags" style="padding-bottom:6px;">
+                <label class="check-item"><input type="checkbox" id="ms-global-padding" /> Global Padding</label>
+                <label class="check-item"><input type="checkbox" id="ms-auth-length" /> Authenticated Length</label>
+              </div>
+            </div>
+
+            <div class="form-row hidden" id="ms-row-ss-extra">
+              <div class="field" style="max-width:180px;"><label>Plugin (Optional)</label><input type="text" id="ms-ss-plugin" dir="ltr" placeholder="obfs-local / v2ray-plugin" /></div>
+              <div class="field"><label>Plugin Options</label><input type="text" id="ms-ss-plugin-opts" dir="ltr" placeholder="obfs=http;obfs-host=..." /></div>
+              <div class="check-row" style="padding-bottom:6px;">
+                <label class="check-item"><input type="checkbox" id="ms-uot" /> UDP over TCP</label>
+              </div>
+            </div>
+
+            <div class="hidden" id="ms-row-hy2" style="display:flex; flex-direction:column; gap:10px;">
+              <div class="form-row">
+                <div class="field"><label>Upload Mbps (0 = BBR auto)</label><input type="number" id="ms-hy2-up" min="0" placeholder="0" /></div>
+                <div class="field"><label>Download Mbps (0 = BBR auto)</label><input type="number" id="ms-hy2-down" min="0" placeholder="0" /></div>
+                <div class="field">
+                  <label>Obfs Type</label>
+                  <select id="ms-hy2-obfs">
+                    <option value="">None</option>
+                    <option value="salamander">salamander</option>
+                  </select>
+                </div>
+                <div class="field"><label>Obfs Password</label><input type="text" id="ms-hy2-obfs-pass" dir="ltr" /></div>
+              </div>
+              <div class="form-row">
+                <div class="field"><label>Port Hopping Ranges (Optional)</label><input type="text" id="ms-hy2-ports" dir="ltr" placeholder="e.g. 20000:50000" /></div>
+                <div class="field" style="max-width:180px;"><label>Hop Interval</label><input type="text" id="ms-hy2-hop-interval" dir="ltr" placeholder="30s" /></div>
+              </div>
+            </div>
+
+            <div class="hidden" id="ms-row-tuic" style="display:flex; flex-direction:column; gap:10px;">
+              <div class="form-row">
+                <div class="field">
+                  <label>Congestion Control</label>
+                  <select id="ms-tuic-cc">
+                    <option value="bbr">bbr</option>
+                    <option value="cubic">cubic</option>
+                    <option value="new_reno">new_reno</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>UDP Relay Mode</label>
+                  <select id="ms-tuic-udp-mode">
+                    <option value="native">native</option>
+                    <option value="quic">quic</option>
+                  </select>
+                </div>
+                <div class="field" style="max-width:150px;"><label>Heartbeat</label><input type="text" id="ms-tuic-heartbeat" dir="ltr" placeholder="10s" /></div>
+              </div>
+              <div class="check-row">
+                <label class="check-item"><input type="checkbox" id="ms-tuic-zero-rtt" /> Zero-RTT Handshake</label>
+              </div>
+            </div>
+
+            <div class="hidden" id="ms-row-wg" style="display:flex; flex-direction:column; gap:10px;">
+              <div class="form-row">
+                <div class="field" style="flex:1.5;"><label>Local Interface Address(es)</label><input type="text" id="ms-wg-addr" dir="ltr" placeholder="10.0.0.2/32" /></div>
+                <div class="field" style="max-width:120px;"><label>MTU</label><input type="number" id="ms-wg-mtu" min="1280" max="9000" value="1400" /></div>
+                <div class="field" style="max-width:160px;"><label>Reserved (3 bytes)</label><input type="text" id="ms-wg-reserved" dir="ltr" placeholder="e.g. 0,0,0" /></div>
+              </div>
+              <div class="form-row">
+                <div class="field"><label>Private Key</label><input type="text" id="ms-wg-privkey" dir="ltr" placeholder="Base64 WireGuard private key" /></div>
+                <div class="field"><label>Peer Public Key</label><input type="text" id="ms-wg-pubkey" dir="ltr" placeholder="Base64 peer public key" /></div>
+              </div>
+              <div class="form-row">
+                <div class="field"><label>Pre-Shared Key (Optional)</label><input type="text" id="ms-wg-psk" dir="ltr" /></div>
+                <div class="field"><label>Allowed IPs</label><input type="text" id="ms-wg-allowed-ips" dir="ltr" value="0.0.0.0/0, ::/0" /></div>
+              </div>
+            </div>
+
+            <div class="hidden" id="ms-row-ssh" style="display:flex; flex-direction:column; gap:10px;">
+              <div class="form-row">
+                <div class="field"><label>SSH Username</label><input type="text" id="ms-ssh-user" dir="ltr" placeholder="root / ubuntu" /></div>
+                <div class="field"><label>SSH Password (optional if key set)</label><input type="text" id="ms-ssh-pass" dir="ltr" placeholder="SSH password" /></div>
+                <div class="field"><label>Client Version (Optional)</label><input type="text" id="ms-ssh-client-ver" dir="ltr" placeholder="SSH-2.0-OpenSSH_9.6" /></div>
+              </div>
+              <div class="field">
+                <label>Private Key (PEM / OpenSSH, Optional)</label>
+                <textarea id="ms-ssh-privkey" dir="ltr" rows="3" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+              </div>
+              <div class="form-row">
+                <div class="field"><label>Key Passphrase (Optional)</label><input type="text" id="ms-ssh-passphrase" dir="ltr" /></div>
+                <div class="field"><label>Host Key Algorithms (Optional)</label><input type="text" id="ms-ssh-hk-alg" dir="ltr" placeholder="ssh-ed25519,rsa-sha2-256" /></div>
+              </div>
+              <div class="field">
+                <label>Pinned Server Host Key(s) (Optional, one per line)</label>
+                <textarea id="ms-ssh-hostkey" dir="ltr" rows="2" placeholder="ssh-ed25519 AAAAC3..."></textarea>
+              </div>
+            </div>
+          </div>
+
+          <div class="editor-section hidden" id="ms-sec-ssh-proxy">
+            <div class="editor-section-title">SSH Proxy &amp; Payload Tunnel</div>
+            <div class="form-row">
+              <div class="field" style="max-width:260px;">
+                <label>Proxy / Tunnel Mode</label>
+                <select id="ms-ssh-proxy-mode">
+                  <option value="none">Direct SSH (No Proxy)</option>
+                  <option value="http">HTTP / HTTPS Proxy (CONNECT)</option>
+                  <option value="socks">SOCKS5 / SOCKS4a Proxy</option>
+                  <option value="payload">Custom HTTP Payload / WS / SSL+SNI</option>
+                </select>
+              </div>
+              <div class="field hidden" id="ms-wrap-ssh-proxy-host"><label>Proxy / CDN / SNI Host</label><input type="text" id="ms-ssh-proxy-host" dir="ltr" placeholder="proxy.example.com" /></div>
+              <div class="field hidden" id="ms-wrap-ssh-proxy-port" style="flex:0 0 110px; min-width:90px; max-width:110px;"><label>Proxy Port</label><input type="number" id="ms-ssh-proxy-port" min="1" max="65535" value="8080" /></div>
+              <div class="field hidden" id="ms-wrap-ssh-socks-ver" style="max-width:120px;">
+                <label>SOCKS Ver</label>
+                <select id="ms-ssh-proxy-socks-ver">
+                  <option value="5">SOCKS5</option>
+                  <option value="4a">SOCKS4a</option>
+                  <option value="4">SOCKS4</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row hidden" id="ms-row-ssh-proxy-auth">
+              <div class="field"><label>Proxy Username (Optional)</label><input type="text" id="ms-ssh-proxy-user" dir="ltr" /></div>
+              <div class="field"><label>Proxy Password (Optional)</label><input type="text" id="ms-ssh-proxy-pass" dir="ltr" /></div>
+              <div class="field hidden" id="ms-wrap-ssh-proxy-path"><label>HTTP Path (Optional)</label><input type="text" id="ms-ssh-proxy-path" dir="ltr" placeholder="/" /></div>
+            </div>
+
+            <div class="field hidden" id="ms-wrap-ssh-proxy-headers">
+              <label>HTTP CONNECT Headers (one per line: Key: Value)</label>
+              <textarea id="ms-ssh-proxy-headers" dir="ltr" rows="2" placeholder="Host: ea.com"></textarea>
+            </div>
+
+            <div class="hidden" id="ms-row-ssh-proxy-tls" style="display:flex; flex-direction:column; gap:8px;">
+              <div class="check-row">
+                <label class="check-item"><input type="checkbox" id="ms-ssh-proxy-tls" /> Enable SSL / TLS Wrapping</label>
+                <label class="check-item"><input type="checkbox" id="ms-ssh-proxy-insecure" /> Allow Insecure TLS (Spoofed SNI / Self-Signed)</label>
+              </div>
+              <div class="form-row hidden" id="ms-row-ssh-proxy-tls-fields">
+                <div class="field"><label>TLS SNI</label><input type="text" id="ms-ssh-proxy-sni" dir="ltr" placeholder="ea.com" /></div>
+                <div class="field" id="ms-wrap-ssh-proxy-fp">
+                  <label>uTLS Fingerprint (HTTP Proxy)</label>
+                  <select id="ms-ssh-proxy-fp">
+                    <option value="">Default</option>
+                    <option value="edge">edge</option>
+                    <option value="firefox">firefox</option>
+                    <option value="safari">safari</option>
+                    <option value="ios">ios</option>
+                    <option value="chrome">chrome</option>
+                    <option value="android">android</option>
+                    <option value="random">random</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="hidden" id="ms-row-ssh-payload" style="display:flex; flex-direction:column; gap:8px;">
+              <div class="field">
+                <label>HTTP Payload Template</label>
+                <textarea id="ms-ssh-payload" dir="ltr" rows="3" placeholder="GET / HTTP/1.1[crlf]Host: [sni][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]"></textarea>
+              </div>
+              <div class="filter-pills" style="margin-bottom:0;">
+                <button class="filter-pill" type="button" data-ssh-payload-preset="ws">Preset: WebSocket Upgrade</button>
+                <button class="filter-pill" type="button" data-ssh-payload-preset="connect">Preset: HTTP CONNECT</button>
+                <button class="filter-pill" type="button" data-ssh-payload-preset="split">Preset: Split CONNECT</button>
+                <button class="filter-pill" type="button" data-ssh-payload-preset="clear">Clear (SSL/Direct)</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="editor-section" id="ms-sec-transport">
+            <div class="editor-section-title">Transport Layer</div>
+            <div class="form-row">
+              <div class="field" style="max-width:210px;">
+                <label>Network / Transport</label>
+                <select id="ms-network">
+                  <option value="tcp">tcp (raw)</option>
+                  <option value="ws">ws (WebSocket)</option>
+                  <option value="grpc">grpc</option>
+                  <option value="http">http / h2</option>
+                  <option value="httpupgrade">httpupgrade</option>
+                  <option value="quic">quic</option>
+                </select>
+              </div>
+              <div class="field hidden" id="ms-wrap-tr-host"><label>Host Header / HTTP Host</label><input type="text" id="ms-tr-host" dir="ltr" placeholder="cdn.example.com" /></div>
+              <div class="field hidden" id="ms-wrap-tr-path"><label>Path</label><input type="text" id="ms-tr-path" dir="ltr" placeholder="/" /></div>
+              <div class="field hidden" id="ms-wrap-tr-method" style="max-width:130px;"><label>HTTP Method</label><input type="text" id="ms-tr-method" dir="ltr" placeholder="GET" /></div>
+            </div>
+            <div class="form-row hidden" id="ms-row-ws-extra">
+              <div class="field" style="max-width:170px;"><label>Max Early Data (Bytes)</label><input type="number" id="ms-tr-ed" min="0" placeholder="0 (e.g. 2048)" /></div>
+              <div class="field"><label>Early Data Header Name</label><input type="text" id="ms-tr-ed-header" dir="ltr" placeholder="Sec-WebSocket-Protocol" /></div>
+            </div>
+            <div class="form-row hidden" id="ms-row-grpc-extra">
+              <div class="field"><label>gRPC Service Name</label><input type="text" id="ms-tr-service-name" dir="ltr" placeholder="mygrpc" /></div>
+              <div class="field" style="max-width:140px;"><label>Idle Timeout</label><input type="text" id="ms-tr-idle" dir="ltr" placeholder="15s" /></div>
+              <div class="field" style="max-width:140px;"><label>Ping Timeout</label><input type="text" id="ms-tr-ping" dir="ltr" placeholder="15s" /></div>
+              <div class="check-row" style="padding-bottom:6px;">
+                <label class="check-item"><input type="checkbox" id="ms-tr-permit-no-stream" /> Permit Without Stream</label>
+              </div>
+            </div>
+            <div class="field hidden" id="ms-wrap-tr-headers">
+              <label>Custom Headers (one per line: Key: Value)</label>
+              <textarea id="ms-tr-headers" dir="ltr" rows="2" placeholder="User-Agent: Mozilla/5.0"></textarea>
+            </div>
+          </div>
+
+          <div class="editor-section" id="ms-sec-tls">
+            <div class="editor-section-title">TLS &amp; REALITY Security</div>
+            <div class="form-row">
+              <div class="field" style="max-width:165px;">
+                <label>Stream Security</label>
+                <select id="ms-security">
+                  <option value="reality">reality</option>
+                  <option value="tls">tls</option>
+                  <option value="none">none</option>
+                </select>
+              </div>
+              <div class="field" id="ms-wrap-sni"><label>SNI (Server Name)</label><input type="text" id="ms-sni" dir="ltr" placeholder="ea.com" /></div>
+              <div class="field" id="ms-wrap-fp">
+                <label>uTLS Fingerprint</label>
+                <select id="ms-fp">
+                  <option value="">None (Go Default TLS)</option>
+                  <option value="edge">edge (Fixed SNI — Best for REALITY)</option>
+                  <option value="firefox">firefox (Fixed SNI — REALITY safe)</option>
+                  <option value="safari">safari (Fixed SNI — REALITY safe)</option>
+                  <option value="ios">ios (Fixed SNI — REALITY safe)</option>
+                  <option value="chrome">chrome</option>
+                  <option value="qq">qq</option>
+                  <option value="360">360</option>
+                  <option value="android">android (Plain TLS only)</option>
+                  <option value="random">random</option>
+                  <option value="randomized">randomized</option>
+                </select>
+              </div>
+            </div>
+            <div class="field-warn hidden" id="ms-fp-warn">Warning: sing-box REALITY does not support the 'android' uTLS fingerprint. Use 'edge', 'firefox', 'safari', or 'ios' instead.</div>
+            <div class="form-row" id="ms-row-reality">
+              <div class="field" style="flex:1.6;"><label>REALITY Public Key (pbk)</label><input type="text" id="ms-pbk" dir="ltr" placeholder="Base64url public key" /></div>
+              <div class="field" style="max-width:200px;"><label>REALITY Short ID (sid)</label><input type="text" id="ms-sid" dir="ltr" placeholder="e.g. 1a2b3c" /></div>
+            </div>
+            <div class="form-row" id="ms-row-tls-extra">
+              <div class="field" id="ms-wrap-alpn"><label>ALPN (comma-separated)</label><input type="text" id="ms-alpn" dir="ltr" placeholder="h2,http/1.1" /></div>
+              <div class="field" style="max-width:140px;">
+                <label>Min TLS Version</label>
+                <select id="ms-tls-min">
+                  <option value="">Default</option>
+                  <option value="1.2">1.2</option>
+                  <option value="1.3">1.3</option>
+                </select>
+              </div>
+              <div class="field" style="max-width:140px;">
+                <label>Max TLS Version</label>
+                <select id="ms-tls-max">
+                  <option value="">Default</option>
+                  <option value="1.2">1.2</option>
+                  <option value="1.3">1.3</option>
+                </select>
+              </div>
+            </div>
+            <div class="check-row" id="ms-row-tls-flags">
+              <label class="check-item" id="ms-wrap-allow-insecure"><input type="checkbox" id="ms-allow-insecure" /> Allow Insecure (Skip Cert Verify)</label>
+              <label class="check-item"><input type="checkbox" id="ms-disable-sni" /> Disable SNI</label>
+            </div>
+          </div>
+
+          <details class="editor-section" id="ms-sec-advanced">
+            <summary><span class="editor-section-title">Multiplex (Mux) &amp; Advanced Dialer</span><span class="field-hint">Click to expand</span></summary>
+            <div style="display:flex; flex-direction:column; gap:10px;">
+              <div class="check-row" id="ms-mux-toggle-row">
+                <label class="check-item"><input type="checkbox" id="ms-mux-enabled" /> Enable Multiplex (Mux)</label>
+                <label class="check-item"><input type="checkbox" id="ms-mux-padding" /> Mux Padding</label>
+              </div>
+              <div class="form-row hidden" id="ms-row-mux-fields">
+                <div class="field">
+                  <label>Mux Protocol</label>
+                  <select id="ms-mux-protocol">
+                    <option value="h2mux">h2mux</option>
+                    <option value="smux">smux</option>
+                    <option value="yamux">yamux</option>
+                  </select>
+                </div>
+                <div class="field" style="max-width:120px;"><label>Max Conns</label><input type="number" id="ms-mux-max-conns" min="0" value="4" /></div>
+                <div class="field" style="max-width:120px;"><label>Min Streams</label><input type="number" id="ms-mux-min-streams" min="0" value="4" /></div>
+                <div class="field" style="max-width:120px;"><label>Max Streams</label><input type="number" id="ms-mux-max-streams" min="0" placeholder="0" /></div>
+              </div>
+              <div class="form-row hidden" id="ms-row-mux-brutal">
+                <div class="field"><label>TCP Brutal Up Mbps (Optional)</label><input type="number" id="ms-mux-brutal-up" min="0" placeholder="0" /></div>
+                <div class="field"><label>TCP Brutal Down Mbps (Optional)</label><input type="number" id="ms-mux-brutal-down" min="0" placeholder="0" /></div>
+              </div>
+              <div class="form-row">
+                <div class="field" style="max-width:180px;">
+                  <label>Dial Network</label>
+                  <select id="ms-dial-net">
+                    <option value="">TCP + UDP (Default)</option>
+                    <option value="tcp">TCP only</option>
+                    <option value="udp">UDP only</option>
+                  </select>
+                </div>
+                <div class="check-row" style="padding-bottom:6px;">
+                  <label class="check-item"><input type="checkbox" id="ms-tfo" /> TCP Fast Open</label>
+                  <label class="check-item"><input type="checkbox" id="ms-mptcp" /> TCP Multi-Path (MPTCP)</label>
+                </div>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div id="ms-pane-json" class="hidden">
+          <div class="field" style="margin-bottom:8px;"><label>Display Name</label><input type="text" id="ms-json-name" placeholder="Custom Outbound" /></div>
+          <div class="field">
+            <label>sing-box Outbound or WireGuard Endpoint JSON</label>
+            <textarea id="ms-json-body" dir="ltr" rows="16" placeholder="{&quot;type&quot;: &quot;vless&quot;, &quot;server&quot;: &quot;...&quot;, &quot;server_port&quot;: 443, &quot;uuid&quot;: &quot;...&quot;}"></textarea>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeModal('modal-server')" data-i18n="common.cancel">Cancel</button>
+        <button class="btn" id="btn-ms-save" data-i18n="modal.server.save">Save Server</button>
+        <button class="btn primary" id="btn-ms-save-reconnect" data-i18n="modal.server.save_reconnect">Save &amp; Reconnect</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Generate Free Cloudflare WARP Modal -->
+  <div class="modal-backdrop" id="modal-warp-gen">
+    <div class="modal" style="max-width: 540px;">
+      <div class="modal-head">
+        <span>&#9889; Generate Free Cloudflare WARP Config</span>
+        <button class="btn sm icon-btn" onclick="closeModal('modal-warp-gen')" data-i18n-aria="common.close" aria-label="Close"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+      </div>
+      <div class="modal-body" style="display:flex; flex-direction:column; gap:12px;">
+        <div class="field">
+          <label for="wg-gen-name">Remarks / Display Name (Optional)</label>
+          <input type="text" id="wg-gen-name" value="Cloudflare WARP (Direct)" placeholder="Cloudflare WARP (Direct)" />
+        </div>
+        <div class="form-row">
+          <div class="field" style="flex:1.6;">
+            <label for="mwg-endpoint">Endpoint IP</label>
+            <select id="mwg-endpoint" dir="ltr">
+              <option value="188.114.97.3" selected>188.114.97.3 — Clean EU/FRA (Recommended)</option>
+              <option value="188.114.99.3">188.114.99.3 — Clean EU/FRA #2</option>
+              <option value="188.114.96.3">188.114.96.3 — Clean EU/FRA #3</option>
+              <option value="188.114.98.3">188.114.98.3 — Clean EU/FRA #4</option>
+              <option value="162.159.192.1">162.159.192.1 — Default Anycast</option>
+            </select>
+          </div>
+          <div class="field" style="max-width:170px;">
+            <label for="wg-gen-port">WARP UDP Port</label>
+            <select id="wg-gen-port" dir="ltr">
+              <option value="2408" selected>2408 (Default)</option>
+              <option value="500">500</option>
+              <option value="1701">1701</option>
+              <option value="4500">4500</option>
+            </select>
+          </div>
+        </div>
+        <div class="field-hint">
+          Low-Latency Tuning: MTU 1280 • 4 Workers • 25s Keepalive • Clean EU/FRA Anycast IPv4.
+        </div>
+        <div class="field-hint">
+          Registers a fresh free Cloudflare WARP WireGuard keypair directly with Cloudflare API and saves it as a ready-to-use profile.
+        </div>
+        <div class="field-hint hidden" id="wg-gen-status"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" type="button" onclick="closeModal('modal-warp-gen')" data-i18n="common.cancel">Cancel</button>
+        <button class="btn primary" type="button" id="btn-wg-gen-submit">&#9889; Generate &amp; Save Free WARP</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Running Process Picker Modal -->
+  <div class="modal-backdrop" id="modal-procs">
+    <div class="modal">
+      <div class="modal-head">
+        <span data-i18n="modal.procs.title">Pick Running Windows Application</span>
+        <button class="btn sm icon-btn" onclick="closeModal('modal-procs')" data-i18n-aria="common.close" aria-label="Close"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+      </div>
+      <div class="modal-body">
+        <input type="text" id="proc-search" data-i18n-placeholder="modal.procs.search_ph" placeholder="Search process (e.g. chrome, discord)..." style="margin-bottom:10px;" />
+        <div class="table-wrap" style="max-height:380px;">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="modal.procs.col_exe">Executable</th>
+                <th data-i18n="modal.procs.col_path">Path</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="proc-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <script src="i18n.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
