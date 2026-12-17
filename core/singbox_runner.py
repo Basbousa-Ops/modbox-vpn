@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
 CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_CONSOLE = 0x00000010
+DEFAULT_REALITY_ALT_PORT = 2053
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -121,6 +122,11 @@ class SingboxRunner:
         self._proc: subprocess.Popen[bytes] | None = None
         self._reader_thread: threading.Thread | None = None
         self._watcher_thread: threading.Thread | None = None
+        self._health_thread: threading.Thread | None = None
+        self._health_stop_event: threading.Event | None = None
+        self._health_check_interval: float = 15.0
+        self._health_probe_timeout: float = 4.0
+        self._health_fail_threshold: int = 2
         self._connected_at: float | None = None
         self._active_profile: dict[str, Any] | None = None
         self._runtime: dict[str, Any] = {}
@@ -388,8 +394,221 @@ class SingboxRunner:
             ips.append(ep_v4)
         return relay, port, ips
 
+    @staticmethod
+    def _is_vless_reality_profile(profile: dict[str, Any]) -> bool:
+        ob = profile.get("outbound")
+        if not isinstance(ob, dict):
+            return False
+        if str(ob.get("type") or "").strip().lower() != "vless":
+            return False
+        tls = ob.get("tls")
+        if not isinstance(tls, dict):
+            return False
+        reality = tls.get("reality")
+        if not isinstance(reality, dict):
+            return False
+        return bool(reality.get("enabled") or reality.get("public_key"))
+
+    @staticmethod
+    def _get_profile_port(profile: dict[str, Any]) -> int:
+        ob = profile.get("outbound")
+        raw = ob.get("server_port") if isinstance(ob, dict) else None
+        if raw is None:
+            raw = profile.get("port")
+        try:
+            return int(raw or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _resolve_reality_fallback(
+        self,
+        profile: dict[str, Any],
+        engine: dict[str, Any],
+        all_profiles: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], int] | None:
+        """Return (cloned_fallback_profile, alt_port) for VLESS Reality on port 443, else None."""
+        if engine.get("reality_failover_enabled") is False:
+            return None
+        if not self._is_vless_reality_profile(profile):
+            return None
+        primary_port = self._get_profile_port(profile)
+        if primary_port != 443:
+            return None
+
+        ob = profile.get("outbound") or {}
+        alt_port: int | None = None
+
+        # 1. Explicit per-profile override
+        for raw_candidate in (profile.get("alt_port"), ob.get("_alt_port"), ob.get("alt_port")):
+            if raw_candidate is not None:
+                try:
+                    alt_port = int(raw_candidate)
+                    break
+                except (TypeError, ValueError):
+                    pass
+
+        # 2. Matching sibling profile in saved configs (same server + uuid, different port)
+        if alt_port is None:
+            server = str(ob.get("server") or profile.get("server") or "").strip().lower()
+            uuid = str(ob.get("uuid") or "").strip()
+            if server and uuid:
+                for sibling in all_profiles:
+                    if not isinstance(sibling, dict) or not self._is_vless_reality_profile(sibling):
+                        continue
+                    sib_ob = sibling.get("outbound") or {}
+                    sib_server = str(sib_ob.get("server") or sibling.get("server") or "").strip().lower()
+                    sib_uuid = str(sib_ob.get("uuid") or "").strip()
+                    sib_port = self._get_profile_port(sibling)
+                    if sib_server == server and sib_uuid == uuid and sib_port > 0 and sib_port != 443:
+                        alt_port = sib_port
+                        break
+
+        # 3. Engine settings override or default (2053)
+        if alt_port is None:
+            raw_eng = engine.get("reality_alt_port")
+            if raw_eng is not None:
+                try:
+                    alt_port = int(raw_eng)
+                except (TypeError, ValueError):
+                    alt_port = DEFAULT_REALITY_ALT_PORT
+            else:
+                alt_port = DEFAULT_REALITY_ALT_PORT
+
+        if not alt_port or alt_port == 443:
+            return None
+
+        cloned = json.loads(json.dumps(profile))
+        if isinstance(cloned.get("outbound"), dict):
+            cloned["outbound"]["server_port"] = alt_port
+        cloned["port"] = alt_port
+        return cloned, alt_port
+
+    def _stop_health_monitor(self) -> None:
+        ev = self._health_stop_event
+        self._health_stop_event = None
+        if ev is not None:
+            ev.set()
+
+    def _start_and_verify_instance(
+        self,
+        *,
+        core: Path,
+        target_profile: dict[str, Any],
+        engine: dict[str, Any],
+        runtime: dict[str, Any],
+        config_inputs: dict[str, Any],
+        ssh_relay_port: int | None,
+        masque_relay_port: int | None,
+        clash_secret: str,
+        resolved_ips: list[str],
+        resolved_host_map: dict[str, list[str]],
+        resolved_direct_dns: str | None,
+        all_profiles: list[dict[str, Any]],
+        extra_ssh_relay_ports: dict[str, int],
+        extra_masque_relay_ports: dict[str, int],
+        mixed_port: int,
+        clash_port: int,
+    ) -> tuple[bool, subprocess.Popen[bytes] | None, dict[str, Any] | None, str]:
+        """Build config, validate, spawn sing-box, wait until ready, and verify connectivity."""
+        try:
+            config = build_singbox_config(
+                profile=target_profile,
+                engine=engine,
+                split_tunnel=config_inputs.get("split_tunnel"),
+                limiter_relays=config_inputs.get("limiter_relays"),
+                global_limiter_relay=config_inputs.get("global_limiter_relay"),
+                ssh_payload_relay_port=ssh_relay_port,
+                masque_relay_port=masque_relay_port,
+                clash_secret=clash_secret,
+                resolved_server_ips=resolved_ips,
+                resolved_server_hosts=resolved_host_map,
+                resolved_direct_dns=resolved_direct_dns,
+                extra_profiles=all_profiles,
+                extra_ssh_relay_ports=extra_ssh_relay_ports,
+                extra_masque_relay_ports=extra_masque_relay_ports,
+            )
+        except Exception as exc:
+            return False, None, None, f"Config build error: {exc}"
+
+        ok_check, check_msg = self.validate_config(config)
+        if not ok_check:
+            return False, None, None, f"sing-box config validation failed: {check_msg}"
+
+        self._last_config = config
+        payload = json.dumps(config).encode("utf-8")
+        max_attempts = 2 if runtime["tun_enabled"] else 1
+        ready_timeout = 12.0 if runtime["tun_enabled"] else 8.0
+        last_err = ""
+        started_proc: subprocess.Popen[bytes] | None = None
+
+        for attempt in range(max_attempts):
+            startup_lines: list[str] = []
+            try:
+                proc = self._spawn_core(core, payload)
+            except Exception as exc:
+                last_err = f"Failed to launch sing-box: {exc}"
+                self.ctx.emit_log("ERROR", last_err)
+                break
+
+            reader = threading.Thread(
+                target=self._read_output,
+                args=(proc, startup_lines),
+                daemon=True,
+                name="singbox-logs",
+            )
+            reader.start()
+
+            ready = self._wait_until_ready(proc, clash_port, clash_secret, timeout=ready_timeout)
+            if ready:
+                started_proc = proc
+                self._reader_thread = reader
+                break
+
+            rc = proc.poll()
+            if rc is None:
+                _graceful_stop_process(proc, timeout=3.0)
+                rc = proc.poll()
+            reader.join(timeout=0.5)
+            last_err = self._extract_startup_error(startup_lines, rc)
+
+            wintun_busy = any(
+                needle in last_err.lower()
+                for needle in (
+                    "already exists",
+                    "open existing adapter",
+                    "configure tun interface",
+                    "did not become ready",
+                )
+            )
+            if attempt + 1 < max_attempts and wintun_busy:
+                self.ctx.emit_log(
+                    "SYSTEM",
+                    "TUN adapter was still releasing from previous session; retrying cleanly in 1.5s...",
+                )
+                time.sleep(1.5)
+                continue
+            break
+
+        if started_proc is None:
+            return False, None, config, last_err or "Failed to start sing-box."
+
+        if os.name == "nt" and runtime["tun_enabled"] and engine.get("bypass_lan", True):
+            self._apply_windows_mdns_routes(runtime["tun_interface_name"])
+            self._write_session_marker(True, runtime["tun_interface_name"], self._mdns_routes)
+        else:
+            self._write_session_marker(True, runtime["tun_interface_name"])
+
+        probe_ok, probe_err = self._verify_tunnel_connectivity(started_proc, mixed_port, timeout=6.0)
+        if not probe_ok:
+            _graceful_stop_process(started_proc, timeout=3.0)
+            self._cleanup_windows_mdns_routes()
+            return False, None, config, probe_err
+
+        return True, started_proc, config, ""
+
     def connect(self, profile: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
+            self._stop_health_monitor()
             was_running = self.is_running
             if was_running:
                 self.disconnect()
@@ -416,8 +635,16 @@ class SingboxRunner:
 
             # Fetch split_tunnel & saved profiles BEFORE resolving IPs / starting relays
             # so all extra split-tunnel target profiles are resolved and relays started cleanly.
+            def _safe_get_module(mod_id: str) -> Any:
+                if not self.ctx:
+                    return None
+                try:
+                    return self.ctx.get_module(mod_id)
+                except Exception:
+                    return None
+
             early_split_tunnel: dict[str, Any] | None = None
-            split_mod = self.ctx.get_module("split_tunnel") if self.ctx else None
+            split_mod = _safe_get_module("split_tunnel")
             if split_mod is not None:
                 if hasattr(split_mod, "get_config"):
                     try:
@@ -433,7 +660,7 @@ class SingboxRunner:
                         early_split_tunnel = None
 
             all_profiles: list[dict[str, Any]] = []
-            cfg_mod = self.ctx.get_module("configs") if self.ctx else None
+            cfg_mod = _safe_get_module("configs")
             if cfg_mod is not None and hasattr(cfg_mod, "list_profiles"):
                 try:
                     listed = cfg_mod.list_profiles() or {}
@@ -588,42 +815,12 @@ class SingboxRunner:
             if self.ctx.registry:
                 self.ctx.registry.dispatch("contribute_config", config_inputs)
 
-            try:
-                config = build_singbox_config(
-                    profile=profile,
-                    engine=engine,
-                    split_tunnel=config_inputs.get("split_tunnel"),
-                    limiter_relays=config_inputs.get("limiter_relays"),
-                    global_limiter_relay=config_inputs.get("global_limiter_relay"),
-                    ssh_payload_relay_port=ssh_relay_port,
-                    masque_relay_port=masque_relay_port,
-                    clash_secret=clash_secret,
-                    resolved_server_ips=resolved_ips,
-                    resolved_server_hosts=resolved_host_map,
-                    resolved_direct_dns=resolved_direct_dns,
-                    extra_profiles=all_profiles,
-                    extra_ssh_relay_ports=extra_ssh_relay_ports,
-                    extra_masque_relay_ports=extra_masque_relay_ports,
-                )
-            except Exception as exc:
-                self._stop_ssh_relay()
-                self._stop_masque_relay()
-                self._last_error = f"Config build error: {exc}"
-                self.ctx.emit_log("ERROR", self._last_error)
-                return {"ok": False, "error": self._last_error}
-
-            ok_check, check_msg = self.validate_config(config)
-            if not ok_check:
-                self._stop_ssh_relay()
-                self._stop_masque_relay()
-                self._last_error = f"sing-box config validation failed: {check_msg}"
-                self.ctx.emit_log("ERROR", self._last_error)
-                return {"ok": False, "error": self._last_error}
-
-            self._last_config = config
             self._last_error = None
             self._stopping = False
-            payload = json.dumps(config).encode("utf-8")
+            primary_port = self._get_profile_port(profile)
+            fallback_info = self._resolve_reality_fallback(profile, engine, all_profiles)
+            active_port = primary_port
+            failover_active = False
 
             self.ctx.emit_log(
                 "SYSTEM",
@@ -632,106 +829,89 @@ class SingboxRunner:
                 f"mtu={engine.get('tun_mtu')}, mixed=127.0.0.1:{mixed_port}, clash=127.0.0.1:{clash_port}]",
             )
 
-            max_attempts = 2 if runtime["tun_enabled"] else 1
-            ready_timeout = 12.0 if runtime["tun_enabled"] else 8.0
-            last_err = ""
-            started_proc: subprocess.Popen[bytes] | None = None
+            instance_kwargs: dict[str, Any] = {
+                "core": core,
+                "engine": engine,
+                "runtime": runtime,
+                "config_inputs": config_inputs,
+                "ssh_relay_port": ssh_relay_port,
+                "masque_relay_port": masque_relay_port,
+                "clash_secret": clash_secret,
+                "resolved_ips": resolved_ips,
+                "resolved_host_map": resolved_host_map,
+                "resolved_direct_dns": resolved_direct_dns,
+                "all_profiles": all_profiles,
+                "extra_ssh_relay_ports": extra_ssh_relay_ports,
+                "extra_masque_relay_ports": extra_masque_relay_ports,
+                "mixed_port": mixed_port,
+                "clash_port": clash_port,
+            }
 
-            for attempt in range(max_attempts):
-                startup_lines: list[str] = []
-                try:
-                    proc = self._spawn_core(core, payload)
-                except Exception as exc:
-                    last_err = f"Failed to launch sing-box: {exc}"
-                    self.ctx.emit_log("ERROR", last_err)
-                    break
-
-                reader = threading.Thread(
-                    target=self._read_output,
-                    args=(proc, startup_lines),
-                    daemon=True,
-                    name="singbox-logs",
+            ok, started_proc, config, err_msg = self._start_and_verify_instance(
+                target_profile=profile, **instance_kwargs
+            )
+            if not ok and fallback_info is not None:
+                fb_profile, alt_port = fallback_info
+                self.ctx.emit_log(
+                    "SYSTEM",
+                    f"Primary VLESS Reality port {primary_port} failed ({err_msg}); "
+                    f"failing over to alternate port {alt_port}...",
                 )
-                reader.start()
-
-                # Wait up to 20s in TUN mode so Wintun's 15s orphaned-adapter cleanup finishes
-                # cleanly before retry; healthy boots still return in <1s once Clash API answers.
-                ready = self._wait_until_ready(proc, clash_port, clash_secret, timeout=ready_timeout)
-                if ready:
-                    started_proc = proc
-                    self._reader_thread = reader
-                    break
-
-                # Not ready (crashed or Wintun stalled) — stop it cleanly before reporting/retrying
-                rc = proc.poll()
-                if rc is None:
-                    _graceful_stop_process(proc, timeout=3.0)
-                    rc = proc.poll()
-                reader.join(timeout=0.5)
-                last_err = self._extract_startup_error(startup_lines, rc)
-
-                wintun_busy = any(
-                    needle in last_err.lower()
-                    for needle in (
-                        "already exists",
-                        "open existing adapter",
-                        "configure tun interface",
-                        "did not become ready",
-                    )
+                ok, started_proc, config, err_msg = self._start_and_verify_instance(
+                    target_profile=fb_profile, **instance_kwargs
                 )
-                if attempt + 1 < max_attempts and wintun_busy:
+                if ok:
+                    active_port = alt_port
+                    failover_active = True
                     self.ctx.emit_log(
                         "SYSTEM",
-                        "TUN adapter was still releasing from previous session; retrying cleanly in 1.5s...",
+                        f"Connected via VLESS Reality alternate port {alt_port}.",
                     )
-                    time.sleep(1.5)
-                    continue
-                break
 
-            if started_proc is None:
-                self._stop_ssh_relay()
-                self._stop_masque_relay()
-                self._proc = None
-                self._connected_at = None
-                self._runtime = {}
-                self._last_error = last_err or "Failed to start sing-box."
-                self.ctx.emit_log("ERROR", self._last_error)
-                if self.ctx.registry:
-                    self.ctx.registry.dispatch("on_disconnected")
-                return {"ok": False, "error": self._last_error, "status": self.get_status()}
-
-            self._proc = started_proc
-            self._active_profile = profile
-            self._runtime = runtime
-            self._write_session_marker(True, runtime["tun_interface_name"])
-
-            if os.name == "nt" and runtime["tun_enabled"] and engine.get("bypass_lan", True):
-                self._apply_windows_mdns_routes(runtime["tun_interface_name"])
-                self._write_session_marker(True, runtime["tun_interface_name"], self._mdns_routes)
-
-            probe_ok, probe_err = self._verify_tunnel_connectivity(started_proc, mixed_port, timeout=6.0)
-            if not probe_ok:
+            if not ok or started_proc is None:
                 self._stopping = True
                 self._proc = None
-                _graceful_stop_process(started_proc, timeout=3.0)
                 self._cleanup_windows_mdns_routes()
                 self._stop_ssh_relay()
                 self._stop_masque_relay()
                 self._connected_at = None
                 self._runtime = {}
-                self._last_error = probe_err
+                self._last_error = err_msg or "Failed to start sing-box."
                 self._write_session_marker(False)
-                self.ctx.emit_log("ERROR", probe_err)
+                self.ctx.emit_log("ERROR", self._last_error)
                 if self.ctx.registry:
                     self.ctx.registry.dispatch("on_disconnected")
-                return {"ok": False, "error": probe_err, "status": self.get_status()}
+                return {"ok": False, "error": self._last_error, "status": self.get_status()}
 
+            runtime["active_port"] = active_port
+            runtime["failover_active"] = failover_active
+            self._last_config = config
+            self._proc = started_proc
+            self._active_profile = profile
+            self._runtime = runtime
             self._connected_at = time.time()
 
             self._watcher_thread = threading.Thread(
                 target=self._watch_process, args=(self._proc,), daemon=True, name="singbox-watch"
             )
             self._watcher_thread.start()
+
+            if not failover_active and fallback_info is not None:
+                fb_profile, alt_port = fallback_info
+                stop_event = threading.Event()
+                self._health_stop_event = stop_event
+                fallback_ctx = {
+                    "fallback_profile": fb_profile,
+                    "alt_port": alt_port,
+                    "instance_kwargs": instance_kwargs,
+                }
+                self._health_thread = threading.Thread(
+                    target=self._watch_tunnel_health,
+                    args=(self._proc, stop_event, fallback_ctx),
+                    daemon=True,
+                    name="singbox-health",
+                )
+                self._health_thread.start()
 
             if self.ctx.registry:
                 self.ctx.registry.dispatch("on_connected", profile, runtime)
@@ -905,6 +1085,7 @@ class SingboxRunner:
     def disconnect(self) -> dict[str, Any]:
         with self._lock:
             self._stopping = True
+            self._stop_health_monitor()
             proc = self._proc
             self._proc = None
             if proc is not None and proc.poll() is None:
@@ -1308,11 +1489,94 @@ class SingboxRunner:
         except Exception:
             pass
 
+    def _watch_tunnel_health(
+        self,
+        proc: subprocess.Popen[bytes],
+        stop_event: threading.Event,
+        fallback_ctx: dict[str, Any],
+    ) -> None:
+        """Monitor primary port 443 tunnel health; fail over to alternate port on consecutive stalls."""
+        mixed_port = int(fallback_ctx["instance_kwargs"]["mixed_port"])
+        consecutive_failures = 0
+        while not stop_event.is_set():
+            if stop_event.wait(self._health_check_interval):
+                return
+            if proc.poll() is not None:
+                return
+            probe_ok, _probe_err = self._verify_tunnel_connectivity(
+                proc, mixed_port, timeout=self._health_probe_timeout
+            )
+            if stop_event.is_set():
+                return
+            if probe_ok:
+                consecutive_failures = 0
+                continue
+            consecutive_failures += 1
+            if consecutive_failures >= self._health_fail_threshold:
+                self._perform_runtime_failover(proc, stop_event, fallback_ctx)
+                return
+
+    def _perform_runtime_failover(
+        self,
+        proc: subprocess.Popen[bytes],
+        stop_event: threading.Event,
+        fallback_ctx: dict[str, Any],
+    ) -> None:
+        alt_port = int(fallback_ctx["alt_port"])
+        fb_profile = fallback_ctx["fallback_profile"]
+        instance_kwargs = fallback_ctx["instance_kwargs"]
+        with self._lock:
+            if stop_event.is_set() or self._stopping or self._proc is not proc:
+                return
+            # Detach stalled proc before stopping it so _watch_process suppresses false-disconnect.
+            self._proc = None
+            if self._health_stop_event is stop_event:
+                self._health_stop_event = None
+            stop_event.set()
+            self.ctx.emit_log(
+                "SYSTEM",
+                f"Detected tunnel stall on port 443; failing over to VLESS Reality alternate port {alt_port}...",
+            )
+            _graceful_stop_process(proc, timeout=3.0)
+            self._cleanup_windows_mdns_routes()
+
+            ok, new_proc, fb_config, err_msg = self._start_and_verify_instance(
+                target_profile=fb_profile, **instance_kwargs
+            )
+            if not ok or new_proc is None:
+                self._proc = None
+                self._cleanup_windows_mdns_routes()
+                self._stop_ssh_relay()
+                self._stop_masque_relay()
+                self._connected_at = None
+                self._runtime = {}
+                self._write_session_marker(False)
+                self._last_error = f"Runtime failover to port {alt_port} failed: {err_msg}"
+                self.ctx.emit_log("ERROR", self._last_error)
+                if self.ctx.registry:
+                    self.ctx.registry.dispatch("on_disconnected")
+                return
+
+            self._last_config = fb_config
+            self._last_error = None
+            self._proc = new_proc
+            self._runtime["active_port"] = alt_port
+            self._runtime["failover_active"] = True
+            self._watcher_thread = threading.Thread(
+                target=self._watch_process, args=(new_proc,), daemon=True, name="singbox-watch"
+            )
+            self._watcher_thread.start()
+            self.ctx.emit_log(
+                "SYSTEM",
+                f"Runtime failover succeeded: now connected on VLESS Reality alternate port {alt_port}.",
+            )
+
     def _watch_process(self, proc: subprocess.Popen[bytes]) -> None:
         rc = proc.wait()
         with self._lock:
             if self._stopping or self._proc is not proc:
                 return
+            self._stop_health_monitor()
             self._proc = None
             self._cleanup_windows_mdns_routes()
             self._stop_ssh_relay()
