@@ -60,6 +60,7 @@ from typing import Any
 import webview
 
 from core.config_builder import resolve_server_ipv4s
+from core.crash_reporter import init_crash_reporter
 from core.registry import AppContext, DEFAULT_ENGINE_SETTINGS, ModuleRegistry
 from core.singbox_runner import SingboxRunner
 from modules.windows_integration import (
@@ -613,6 +614,17 @@ def main() -> None:
             pass
 
     ctx.add_log_listener(_file_log_sink)
+    app_version = "1.3.2"
+    try:
+        app_version = str(ctx.manifest.get("version") or "1.3.2")
+    except Exception:
+        pass
+    crash_reporter = init_crash_reporter(
+        data_dir=ctx.data_dir,
+        app_version=app_version,
+        install_hooks=True,
+        flush_async=True,
+    )
     ctx.emit_log("SYSTEM", f"ModBox VPN starting (frozen={IS_FROZEN}, minimized={args.minimized}, admin={is_admin()}).")
 
     runner = SingboxRunner(ctx)
@@ -620,6 +632,9 @@ def main() -> None:
     registry = ModuleRegistry(ctx)
     registry.load_enabled_modules()
     registry.start_all()
+    live_logs_mod = ctx.get_module("live_logs")
+    if live_logs_mod is not None and hasattr(live_logs_mod, "get_recent_lines"):
+        crash_reporter.set_recent_logs_provider(live_logs_mod.get_recent_lines)
     runner.recover_dirty_state()
 
     shutting_down = threading.Event()

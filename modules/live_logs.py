@@ -9,6 +9,7 @@ import time
 from datetime import datetime
 from typing import Any
 
+from core.crash_reporter import report_error
 from modules.base import BaseModule
 
 
@@ -68,6 +69,20 @@ class LiveLogsModule(BaseModule):
                     "message": clean,
                 }
             )
+            recent_snapshot = (
+                [f"[{e['ts']}] [{e['source']}] {e['message']}" for e in list(self._buffer)[-50:]]
+                if cat == "Errors"
+                else None
+            )
+        if cat == "Errors":
+            try:
+                report_error(summary=f"[{source}] {clean}", recent_logs=recent_snapshot)
+            except Exception:
+                pass
+
+    def get_recent_lines(self, limit: int = 50) -> list[str]:
+        with self._lock:
+            return [f"[{e['ts']}] [{e['source']}] {e['message']}" for e in list(self._buffer)[-limit:]]
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
