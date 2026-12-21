@@ -1,6 +1,6 @@
 ; ModBox VPN Windows Installer (Inno Setup 6)
 #define MyAppName "ModBox VPN"
-#define MyAppVersion "1.3.7"
+#define MyAppVersion "1.3.8"
 #define MyAppPublisher "ModBox"
 #define MyAppExeName "ModBoxVPN.exe"
 #define MyAppMutex "Local\ModBoxVPN_SingleInstance_v1"
@@ -43,6 +43,7 @@ Source: "..\dist\ModBoxVPN\*"; DestDir: "{app}"; Flags: ignoreversion recursesub
 Source: "..\ui\*"; DestDir: "{app}\ui"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Official sing-box core + Wintun driver
 Source: "..\bin\sing-box.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "..\bin\sing-box.sha256"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\bin\usque.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\bin\wintun.dll"; DestDir: "{app}\bin"; Flags: ignoreversion
 ; App icons
@@ -59,10 +60,16 @@ Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\assets\modbox.ico"; Tasks: desktopicon
 
 [Run]
+; Install and start hardened ModBoxVPNHelper Windows service (LocalSystem)
+Filename: "sc.exe"; Parameters: "create ModBoxVPNHelper binPath= ""\""{app}\{#MyAppExeName}\"" --helper-service"" start= auto DisplayName= ""ModBox VPN Helper Service"""; Flags: runhidden waituntilterminated
+Filename: "sc.exe"; Parameters: "description ModBoxVPNHelper ""Privileged TUN and WFP Kill Switch helper for ModBox VPN"""; Flags: runhidden waituntilterminated
+Filename: "sc.exe"; Parameters: "start ModBoxVPNHelper"; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent shellexec
 
 [UninstallRun]
-; Stop running app/core cleanly, revert network mutations, and remove auto-start scheduled task on uninstall
+; Stop and delete ModBoxVPNHelper service, stop running app/core cleanly, revert network mutations, and remove auto-start scheduled task on uninstall
+Filename: "sc.exe"; Parameters: "stop ModBoxVPNHelper"; Flags: runhidden waituntilterminated; RunOnceId: "StopHelperSvc"
+Filename: "sc.exe"; Parameters: "delete ModBoxVPNHelper"; Flags: runhidden waituntilterminated; RunOnceId: "DelHelperSvc"
 Filename: "taskkill.exe"; Parameters: "/F /IM ModBoxVPN.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillModBox"
 Filename: "taskkill.exe"; Parameters: "/F /IM sing-box.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillSingBox"
 Filename: "taskkill.exe"; Parameters: "/F /IM usque.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillUsque"
@@ -118,6 +125,8 @@ var
   ResultCode: Integer;
   PsScript: String;
 begin
+  Exec('sc.exe', 'stop ModBoxVPNHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('sc.exe', 'delete ModBoxVPNHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM ModBoxVPN.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM sing-box.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM usque.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

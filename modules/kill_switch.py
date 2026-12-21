@@ -24,6 +24,7 @@ import uuid
 from ctypes import wintypes
 from typing import Any
 
+from core.helper_service import HelperClient
 from core.masque_relay import find_usque_binary
 from core.storage import JsonStore
 from modules.base import BaseModule
@@ -553,6 +554,8 @@ class KillSwitchModule(BaseModule):
         self.store = JsonStore(ctx.data_dir / "kill_switch.json", DEFAULT_KS_DATA)
         self._lock = threading.RLock()
         self._wfp = _WfpDynamicSession()
+        self._helper = HelperClient()
+        self._helper_armed: bool = False
         self._last_error: str | None = None
 
     def _collect_usque_paths(self, core_path: str = "") -> list[str]:
@@ -643,14 +646,31 @@ class KillSwitchModule(BaseModule):
         usque_paths = self._collect_usque_paths(core_path)
         extra_apps = self._collect_extra_app_paths()
         with self._lock:
-            ok, msg = self._wfp.arm(
-                core_exe_path=core_path,
-                tun_cidr_v4=tun_cidr,
-                allow_lan=bool(cfg.get("allow_lan", True)),
-                extra_permit_v4_ips=extra_permit_v4_ips,
-                extra_app_paths=extra_apps,
-                usque_exe_paths=usque_paths,
-            )
+            if os.name == "nt" and not is_windows_admin() and self._helper.is_available():
+                res = self._helper.apply_kill_switch(
+                    "enable",
+                    {
+                        "core_exe_path": core_path,
+                        "tun_cidr_v4": tun_cidr,
+                        "allow_lan": bool(cfg.get("allow_lan", True)),
+                        "extra_permit_v4_ips": list(extra_permit_v4_ips or []),
+                        "extra_app_paths": extra_apps,
+                        "usque_exe_paths": usque_paths,
+                    },
+                )
+                ok = bool(res.get("ok"))
+                msg = str(res.get("message") or res.get("error") or ("WFP Kill Switch armed via helper." if ok else "Helper kill switch failed."))
+                self._helper_armed = ok
+            else:
+                ok, msg = self._wfp.arm(
+                    core_exe_path=core_path,
+                    tun_cidr_v4=tun_cidr,
+                    allow_lan=bool(cfg.get("allow_lan", True)),
+                    extra_permit_v4_ips=extra_permit_v4_ips,
+                    extra_app_paths=extra_apps,
+                    usque_exe_paths=usque_paths,
+                )
+                self._helper_armed = False
             self._last_error = None if ok else msg
         if ok:
             self.ctx.emit_log("KILLSWITCH", f"Armed dynamic WFP Kill Switch (LAN allow={cfg.get('allow_lan', True)}).")
@@ -660,7 +680,10 @@ class KillSwitchModule(BaseModule):
 
     def _disarm_now(self) -> None:
         with self._lock:
-            was_open = self._wfp.is_open
+            was_open = self._wfp.is_open or self._helper_armed
+            if self._helper_armed:
+                self._helper.apply_kill_switch("disable")
+                self._helper_armed = False
             self._wfp.disarm()
             self._last_error = None
         if was_open:
@@ -708,12 +731,14 @@ class KillSwitchModule(BaseModule):
         split_mode = "global"
         if split_mod:
             split_mode = split_mod.get_status().get("mode", "global")
+        helper_avail = self._helper.is_available() if (os.name == "nt" and not is_windows_admin()) else False
         with self._lock:
             return {
                 "enabled": bool(cfg.get("enabled", False)),
                 "allow_lan": bool(cfg.get("allow_lan", True)),
-                "armed": self._wfp.is_open,
+                "armed": self._wfp.is_open or self._helper_armed,
                 "is_admin": is_windows_admin(),
+                "helper_available": helper_avail,
                 "split_mode_warning": split_mode != "global",
                 "last_error": self._last_error,
             }

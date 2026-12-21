@@ -25,6 +25,7 @@ from core.config_builder import (
     resolve_server_ipv4s,
     resolve_server_ipv6s,
 )
+from core.helper_service import HelperClient
 from core.masque_relay import MASQUE_DIRECT_HOSTS, MasqueRelay, find_usque_binary
 from core.ssh_payload_relay import SshPayloadRelay
 from core.win_job import assign_process_to_job
@@ -41,6 +42,53 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text or "").strip()
+
+
+def _is_windows_admin() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+class _HelperProcAdapter:
+    """Minimal Popen-compatible handle for a sing-box process managed by ModBoxVPNHelper."""
+
+    def __init__(self, pid: int, helper: HelperClient):
+        self.pid = int(pid)
+        self._helper = helper
+        self._stopped = False
+        self.stdout = None
+        self.stdin = None
+
+    def poll(self) -> int | None:
+        if self._stopped:
+            return 0
+        st = self._helper.status()
+        if st.get("ok") and st.get("running") and int(st.get("pid") or 0) == self.pid:
+            return None
+        self._stopped = True
+        return 0
+
+    def wait(self, timeout: float | None = None) -> int:
+        deadline = (time.time() + timeout) if timeout is not None else None
+        while self.poll() is None:
+            if deadline is not None and time.time() >= deadline:
+                raise subprocess.TimeoutExpired(cmd="sing-box", timeout=timeout or 0)
+            time.sleep(0.2)
+        return 0
+
+    def terminate(self) -> None:
+        self._stopped = True
+        self._helper.stop_core()
+
+    def kill(self) -> None:
+        self._stopped = True
+        self._helper.stop_core()
 
 
 def _is_windows_shutting_down() -> bool:
@@ -167,6 +215,20 @@ class SingboxRunner:
         self._extra_masque_relays: list[MasqueRelay] = []
         self._mdns_routes: list[tuple[str, int]] = []
         self._session_marker_path = self.ctx.data_dir / "active_session.json"
+        self._helper = HelperClient()
+        self._helper_managed: bool = False
+        self._helper_avail_cache: tuple[float, bool] | None = None
+
+    def is_helper_available(self) -> bool:
+        if os.name != "nt":
+            return False
+        now = time.monotonic()
+        cached = self._helper_avail_cache
+        if cached is not None and (now - cached[0]) < 3.0:
+            return cached[1]
+        avail = self._helper.is_available()
+        self._helper_avail_cache = (now, avail)
+        return avail
 
     def find_core_binary(self) -> Path | None:
         settings = self.ctx.settings_store.load()
@@ -581,7 +643,33 @@ class SingboxRunner:
         max_attempts = 2 if runtime["tun_enabled"] else 1
         ready_timeout = 20.0 if runtime["tun_enabled"] else 8.0
         last_err = ""
-        started_proc: subprocess.Popen[bytes] | None = None
+        started_proc: Any = None
+
+        # When running non-elevated on Windows with TUN enabled, delegate to ModBoxVPNHelper
+        if os.name == "nt" and runtime["tun_enabled"] and not _is_windows_admin():
+            if self.is_helper_available():
+                self.ctx.emit_log("SYSTEM", "Delegating TUN core launch to ModBoxVPNHelper service...")
+                h_res = self._helper.start_core(config, tun=True)
+                if not h_res.get("ok"):
+                    return False, None, config, str(h_res.get("error") or "Helper failed to start sing-box.")
+                h_proc = _HelperProcAdapter(int(h_res.get("pid") or 0), self._helper)
+                ready = self._wait_until_ready(h_proc, clash_port, clash_secret, timeout=ready_timeout)
+                if not ready or self._stopping_event.is_set():
+                    self._helper.stop_core()
+                    return False, None, config, "Cancelled during shutdown." if self._stopping_event.is_set() else "Helper-managed sing-box did not become ready in time."
+                probe_ok, probe_err = self._verify_tunnel_connectivity(h_proc, mixed_port, timeout=6.0)
+                if not probe_ok or self._stopping_event.is_set():
+                    self._helper.stop_core()
+                    return False, None, config, "Cancelled during shutdown." if self._stopping_event.is_set() else probe_err
+                self._helper_managed = True
+                return True, h_proc, config, ""
+            return (
+                False,
+                None,
+                config,
+                "TUN mode requires the ModBoxVPNHelper service or Administrator privileges. "
+                "Relaunch as Administrator or disable TUN to use System Proxy mode.",
+            )
 
         for attempt in range(max_attempts):
             if self._stopping_event.is_set():
@@ -1180,7 +1268,12 @@ class SingboxRunner:
                 self._stop_health_monitor()
                 proc = self._proc
                 self._proc = None
-                if proc is not None and proc.poll() is None:
+                was_helper = self._helper_managed
+                self._helper_managed = False
+                if was_helper:
+                    self.ctx.emit_log("SYSTEM", "Stopping helper-managed sing-box core...")
+                    self._helper.stop_core()
+                elif proc is not None and proc.poll() is None:
                     self.ctx.emit_log("SYSTEM", "Stopping sing-box core...")
                     _graceful_stop_process(proc, timeout=3.5)
                 self._cleanup_windows_mdns_routes()
@@ -1508,6 +1601,8 @@ class SingboxRunner:
         """Full 1-click Windows network recovery: stop cores, disarm kill switch, clean routes/NRPT/proxy/DNS."""
         with self._lock:
             self.disconnect()
+            if os.name == "nt" and not _is_windows_admin() and self.is_helper_available():
+                self._helper.repair_network()
             killed = self._cleanup_orphaned_binaries()
             mdns_cleaned = self._cleanup_all_mdns_routes()
             tun_routes_cleaned = self._cleanup_stale_tun_routes()

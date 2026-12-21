@@ -25,6 +25,12 @@ if os.name == "nt" and len(sys.argv) == 3 and sys.argv[1] == "--ctrl-break":
     sys.exit(0)
 
 
+if len(sys.argv) >= 2 and sys.argv[1] == "--helper-service":
+    from core.helper_service import run_helper_service as _run_helper_service
+
+    sys.exit(_run_helper_service())
+
+
 if len(sys.argv) >= 2 and sys.argv[1] == "--cleanup-network":
     try:
         from pathlib import Path as _Path
@@ -33,9 +39,12 @@ if len(sys.argv) >= 2 and sys.argv[1] == "--cleanup-network":
 
         if getattr(sys, "frozen", False):
             _base = _Path(sys.executable).resolve().parent
-            _local_app = _Path(os.environ.get("LOCALAPPDATA") or (_Path.home() / "AppData" / "Local"))
-            _user_root = _local_app / "ModBox VPN"
-            _data, _feat = _user_root / "data", _user_root / "features.json"
+            if (_base / "portable.txt").exists():
+                _data, _feat = _base / "data", _base / "features.json"
+            else:
+                _local_app = _Path(os.environ.get("LOCALAPPDATA") or (_Path.home() / "AppData" / "Local"))
+                _user_root = _local_app / "ModBox VPN"
+                _data, _feat = _user_root / "data", _user_root / "features.json"
         else:
             _base = _Path(__file__).resolve().parent
             _data, _feat = _base / "data", _base / "features.json"
@@ -76,10 +85,20 @@ SINGLE_INSTANCE_MUTEX = "Local\\ModBoxVPN_SingleInstance_v1"
 ACTIVATE_EVENT_NAME = "Local\\ModBoxVPN_ActivateWindow_v1"
 
 
+def is_portable_mode(base_dir: Path | None = None) -> bool:
+    """Return True when `portable.txt` exists next to ModBoxVPN.exe (or base_dir)."""
+    base = Path(base_dir) if base_dir is not None else (
+        Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
+    )
+    return (base / "portable.txt").exists()
+
+
 def _resolve_runtime_paths() -> tuple[Path, Path, Path]:
-    """Return (base_dir, data_dir, features_path) for installed (.exe) or dev runs."""
+    """Return (base_dir, data_dir, features_path) for installed (.exe), portable, or dev runs."""
     if IS_FROZEN:
         base = Path(sys.executable).resolve().parent
+        if (base / "portable.txt").exists():
+            return base, base / "data", base / "features.json"
         local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
         user_root = local_app / "ModBox VPN"
         return base, user_root / "data", user_root / "features.json"
@@ -358,6 +377,8 @@ class ApiBridge:
             "app_name": self._registry.get_manifest().get("app_name", "ModBox VPN"),
             "version": self._registry.get_manifest().get("version", "1.0.0"),
             "is_admin": is_admin(),
+            "portable_mode": is_portable_mode(self._ctx.base_dir),
+            "helper_service_available": self._runner.is_helper_available(),
             "core_version": self._runner.get_core_version(),
             "language": self.get_language(),
             "status": self.get_status(),
@@ -386,6 +407,8 @@ class ApiBridge:
     def get_status(self) -> dict[str, Any]:
         st = self._runner.get_status()
         st["is_admin"] = is_admin()
+        st["portable_mode"] = is_portable_mode(self._ctx.base_dir)
+        st["helper_service_available"] = self._runner.is_helper_available()
         if st.get("connected"):
             st["state"] = "connected"
         elif st.get("connecting"):
@@ -478,6 +501,10 @@ class ApiBridge:
             clean["clean_leak_guard"] = bool(clean["clean_leak_guard"])
         if "vless_reality_xudp" in clean:
             clean["vless_reality_xudp"] = bool(clean["vless_reality_xudp"])
+        if "protocol_sniffer" in clean:
+            clean["protocol_sniffer"] = bool(clean["protocol_sniffer"])
+        if "sniff_override_destination" in clean:
+            clean["sniff_override_destination"] = bool(clean["sniff_override_destination"])
         updated = self._ctx.settings_store.update({"engine": clean})
         self._runner.invalidate_core_version_cache()
         self._ctx.emit_log("SYSTEM", "Engine settings saved.")
@@ -646,9 +673,9 @@ def main() -> None:
             pass
 
     ctx.add_log_listener(_file_log_sink)
-    app_version = "1.3.7"
+    app_version = "1.3.8"
     try:
-        app_version = str(ctx.manifest.get("version") or "1.3.7")
+        app_version = str(ctx.manifest.get("version") or "1.3.8")
     except Exception:
         pass
     crash_reporter = init_crash_reporter(

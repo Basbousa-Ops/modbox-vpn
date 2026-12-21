@@ -1,0 +1,776 @@
+r"""Hardened Windows Helper Service (`ModBoxVPNHelper`) for ModBox VPN.
+
+Runs as LocalSystem via Windows SCM (`ModBoxVPN.exe --helper-service`) and exposes
+a strict JSON-line RPC over Named Pipe `\\.\pipe\ModBoxVPN_Helper_v1`.
+
+Security invariants:
+  1. Explicit pipe DACL allowing Authenticated Users read/write (no TCP fallback).
+  2. Peer PID + Owner-SID + executable path verification on every request.
+  3. Helper-owned atomic config materialization to `%ProgramData%\ModBox VPN\runtime\config.json`
+     (max 2 MB JSON object; no caller-supplied config paths).
+  4. SHA-256 verification of `bin/sing-box.exe` against `bin/sing-box.sha256` under the
+     trusted install directory before spawning.
+  5. Crash-safe WFP Kill Switch watchdog monitoring both caller UI PID and sing-box PID.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from ctypes import wintypes
+from pathlib import Path
+from typing import Any
+
+SERVICE_NAME = "ModBoxVPNHelper"
+PIPE_NAME = r"\\.\pipe\ModBoxVPN_Helper_v1"
+HELPER_VERSION = "1.3.8"
+MAX_IPC_LINE_BYTES = 2 * 1024 * 1024  # 2 MB hard cap
+
+ALLOWED_COMMANDS = frozenset({
+    "ping",
+    "start_core",
+    "stop_core",
+    "status",
+    "apply_kill_switch",
+    "repair_network",
+})
+
+# SIDs that must never be accepted as interactive local callers
+REJECTED_SIDS = frozenset({
+    "S-1-5-7",   # Anonymous Logon
+    "S-1-5-2",   # Network
+    "S-1-5-1",   # Dialup
+    "S-1-1-0",   # Everyone
+    "S-1-5-14",  # Remote Interactive Logon (optional? keep local/interactive only)
+})
+
+CREATE_NO_WINDOW = 0x08000000
+CREATE_NEW_CONSOLE = 0x00000010
+
+
+def get_helper_runtime_dir() -> Path:
+    r"""Return helper-owned runtime directory under %ProgramData%\ModBox VPN\runtime."""
+    prog_data = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+    return Path(prog_data) / "ModBox VPN" / "runtime"
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Compute lowercase hex SHA-256 digest of a file."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def verify_singbox_binary(base_dir: Path, core_path: Path | None = None) -> tuple[bool, str, Path | None]:
+    """Verify bin/sing-box.exe resides under trusted base_dir and matches bin/sing-box.sha256."""
+    trusted_root = Path(base_dir).resolve()
+    target = (Path(core_path) if core_path is not None else (trusted_root / "bin" / "sing-box.exe")).resolve()
+    try:
+        target.relative_to(trusted_root)
+    except ValueError:
+        return False, f"Untrusted sing-box path outside install directory: {target}", None
+
+    if not target.exists() or not target.is_file():
+        return False, f"sing-box.exe not found at {target}", None
+
+    sha_file = target.parent / "sing-box.sha256"
+    if not sha_file.exists() or not sha_file.is_file():
+        return False, f"Missing pinned hash file: {sha_file}", None
+
+    raw_expected = sha_file.read_text(encoding="utf-8").strip().split()
+    expected = raw_expected[0].strip().lower() if raw_expected else ""
+    if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
+        return False, "Invalid SHA-256 format in bin/sing-box.sha256", None
+
+    actual = compute_file_sha256(target)
+    if actual != expected:
+        return False, f"sing-box.exe SHA-256 mismatch (expected {expected[:12]}..., got {actual[:12]}...)", None
+
+    return True, "ok", target
+
+
+def _harden_runtime_dir_acl(runtime_dir: Path) -> None:
+    """Restrict runtime directory to SYSTEM and Administrators only on Windows."""
+    if os.name != "nt":
+        return
+    try:
+        subprocess.run(
+            [
+                "icacls",
+                str(runtime_dir),
+                "/inheritance:r",
+                "/grant:r",
+                "SYSTEM:(OI)(CI)F",
+                "Administrators:(OI)(CI)F",
+            ],
+            capture_output=True,
+            timeout=5,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except Exception:
+        pass
+
+
+def materialize_config_atomic(config: dict[str, Any], runtime_dir: Path | None = None) -> Path:
+    """Validate config is a JSON object (<= 2 MB) and write atomically to helper-owned path."""
+    if not isinstance(config, dict):
+        raise ValueError("config must be a JSON object")
+    raw = json.dumps(config, indent=2, ensure_ascii=False).encode("utf-8")
+    if len(raw) > MAX_IPC_LINE_BYTES:
+        raise ValueError("config exceeds 2 MB limit")
+
+    rdir = Path(runtime_dir) if runtime_dir is not None else get_helper_runtime_dir()
+    rdir.mkdir(parents=True, exist_ok=True)
+    _harden_runtime_dir_acl(rdir)
+
+    target = rdir / "config.json"
+    tmp = rdir / f"config.{os.getpid()}.{time.time_ns()}.tmp"
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return target
+
+
+def _is_valid_caller_sid(sid_str: str) -> bool:
+    """Return True if SID string is a valid local/interactive user or local admin/system SID."""
+    s = (sid_str or "").strip().upper()
+    if not s or not s.startswith("S-1-"):
+        return False
+    if s in REJECTED_SIDS:
+        return False
+    # Accept local/domain user SIDs (S-1-5-21-...), AzureAD (S-1-12-1-...), SYSTEM (S-1-5-18), Builtin Admins
+    if s.startswith("S-1-5-21-") or s.startswith("S-1-12-1-") or s in ("S-1-5-18", "S-1-5-32-544"):
+        return True
+    return False
+
+
+def _is_trusted_caller_exe(exe_path: str, base_dir: Path) -> bool:
+    """Verify client executable is ModBoxVPN.exe (or Python dev runner when MODBOX_HELPER_DEV=1)."""
+    if not exe_path:
+        return False
+    try:
+        p = Path(exe_path).resolve()
+    except Exception:
+        return False
+    name_low = p.name.lower()
+    if name_low == "modboxvpn.exe":
+        # When installed, prefer matching install directory if ModBoxVPN.exe exists there
+        expected = (Path(base_dir).resolve() / "ModBoxVPN.exe")
+        if expected.exists():
+            return p == expected.resolve()
+        return True
+    if os.environ.get("MODBOX_HELPER_DEV") == "1" and name_low in ("python.exe", "pythonw.exe"):
+        return True
+    return False
+
+
+def _get_process_exe_and_sid(pid: int) -> tuple[str | None, str | None]:
+    """Extract executable path and owner SID string for a Windows process ID."""
+    if os.name != "nt" or pid <= 0:
+        return None, None
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    TOKEN_QUERY = 0x0008
+    TokenUser = 1
+
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+    ]
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.LocalFree.argtypes = [wintypes.HLOCAL]
+    k32.LocalFree.restype = wintypes.HLOCAL
+
+    advapi.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi.OpenProcessToken.restype = wintypes.BOOL
+    advapi.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+    ]
+    advapi.GetTokenInformation.restype = wintypes.BOOL
+    advapi.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    advapi.ConvertSidToStringSidW.restype = wintypes.BOOL
+
+    h_proc = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h_proc:
+        return None, None
+    exe_path: str | None = None
+    sid_str: str | None = None
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(1024)
+        if k32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(size)):
+            exe_path = buf.value
+
+        h_tok = wintypes.HANDLE()
+        if advapi.OpenProcessToken(h_proc, TOKEN_QUERY, ctypes.byref(h_tok)):
+            try:
+                needed = wintypes.DWORD(0)
+                advapi.GetTokenInformation(h_tok, TokenUser, None, 0, ctypes.byref(needed))
+                if needed.value > 0:
+                    raw_buf = ctypes.create_string_buffer(needed.value)
+                    if advapi.GetTokenInformation(h_tok, TokenUser, raw_buf, needed.value, ctypes.byref(needed)):
+                        # First pointer-sized field of TOKEN_USER is PSID
+                        psid = ctypes.c_void_p.from_buffer(raw_buf).value
+                        str_ptr = wintypes.LPWSTR()
+                        if psid and advapi.ConvertSidToStringSidW(psid, ctypes.byref(str_ptr)):
+                            try:
+                                sid_str = str_ptr.value
+                            finally:
+                                k32.LocalFree(str_ptr)
+            finally:
+                k32.CloseHandle(h_tok)
+    finally:
+        k32.CloseHandle(h_proc)
+    return exe_path, sid_str
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if os.name != "nt" or pid <= 0:
+        return False
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    SYNCHRONIZE = 0x00100000
+    WAIT_TIMEOUT = 0x00000102
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid)
+    if not h:
+        return False
+    try:
+        rc = k32.WaitForSingleObject(h, 0)
+        return rc == WAIT_TIMEOUT
+    finally:
+        k32.CloseHandle(h)
+
+
+class HelperCoreManager:
+    """Stateful helper backend managing sing-box.exe, dynamic WFP session, and crash watchdog."""
+
+    def __init__(self, base_dir: Path, runtime_dir: Path | None = None):
+        self.base_dir = Path(base_dir).resolve()
+        self.runtime_dir = Path(runtime_dir) if runtime_dir is not None else get_helper_runtime_dir()
+        self._lock = threading.RLock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._caller_pid: int | None = None
+        self._tun_active: bool = False
+        self._wfp_session: Any = None
+        self._wfp_armed: bool = False
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
+
+    def _ensure_wfp(self) -> Any:
+        if self._wfp_session is None:
+            from modules.kill_switch import _WfpDynamicSession
+
+            self._wfp_session = _WfpDynamicSession()
+        return self._wfp_session
+
+    def _start_watchdog_locked(self) -> None:
+        if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+            return
+        self._watchdog_stop.clear()
+        self._watchdog_thread = threading.Thread(
+            target=self._watchdog_loop,
+            daemon=True,
+            name="modbox-helper-watchdog",
+        )
+        self._watchdog_thread.start()
+
+    def _watchdog_loop(self) -> None:
+        while not self._watchdog_stop.wait(1.0):
+            with self._lock:
+                proc = self._proc
+                caller_pid = self._caller_pid
+                wfp_armed = self._wfp_armed
+                if proc is None and not wfp_armed:
+                    return
+                proc_dead = proc is not None and proc.poll() is not None
+                caller_dead = caller_pid is not None and not _is_pid_alive(caller_pid)
+                if proc_dead or caller_dead:
+                    # Crash-safe teardown: immediately disarm dynamic WFP session
+                    if self._wfp_session is not None and self._wfp_armed:
+                        try:
+                            self._wfp_session.disarm()
+                        except Exception:
+                            pass
+                        self._wfp_armed = False
+                    # If UI died while kill-switch or TUN was active, stop sing-box cleanly
+                    if caller_dead and proc is not None and proc.poll() is None:
+                        self._stop_proc_locked()
+                    if proc_dead:
+                        self._proc = None
+                        self._tun_active = False
+                    if caller_dead:
+                        self._caller_pid = None
+
+    def _stop_proc_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._tun_active = False
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            from core.singbox_runner import _graceful_stop_process
+
+            _graceful_stop_process(proc, timeout=3.5)
+        except Exception:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def handle_request(self, req: dict[str, Any], caller_pid: int) -> dict[str, Any]:
+        if not isinstance(req, dict):
+            return {"ok": False, "error": "Request must be a JSON object."}
+        cmd = str(req.get("cmd") or "").strip()
+        if cmd not in ALLOWED_COMMANDS:
+            return {"ok": False, "error": f"Command '{cmd}' is not allowed."}
+
+        if cmd == "ping":
+            return {"ok": True, "version": HELPER_VERSION, "elevated": True}
+
+        if cmd == "status":
+            with self._lock:
+                running = self._proc is not None and self._proc.poll() is None
+                return {
+                    "ok": True,
+                    "version": HELPER_VERSION,
+                    "running": running,
+                    "pid": self._proc.pid if running and self._proc else None,
+                    "tun": bool(self._tun_active and running),
+                    "kill_switch_armed": bool(self._wfp_armed),
+                }
+
+        if cmd == "start_core":
+            config = req.get("config")
+            if not isinstance(config, dict):
+                return {"ok": False, "error": "start_core requires a JSON object 'config'."}
+            ok_bin, bin_msg, core_path = verify_singbox_binary(self.base_dir)
+            if not ok_bin or core_path is None:
+                return {"ok": False, "error": bin_msg}
+            try:
+                cfg_path = materialize_config_atomic(config, self.runtime_dir)
+            except Exception as exc:
+                return {"ok": False, "error": f"Config write failed: {exc}"}
+
+            with self._lock:
+                self._stop_proc_locked()
+                kwargs: dict[str, Any] = {
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                    "cwd": str(core_path.parent),
+                }
+                if os.name == "nt":
+                    si = subprocess.STARTUPINFO()
+                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                    si.wShowWindow = 0
+                    kwargs["startupinfo"] = si
+                    kwargs["creationflags"] = CREATE_NEW_CONSOLE
+                try:
+                    proc = subprocess.Popen([str(core_path), "run", "-c", str(cfg_path)], **kwargs)
+                except Exception as exc:
+                    return {"ok": False, "error": f"Failed to spawn sing-box: {exc}"}
+                self._proc = proc
+                self._caller_pid = caller_pid
+                self._tun_active = bool(req.get("tun", True))
+                self._start_watchdog_locked()
+                return {"ok": True, "pid": proc.pid, "config_path": str(cfg_path)}
+
+        if cmd == "stop_core":
+            with self._lock:
+                self._stop_proc_locked()
+                if self._wfp_session is not None and self._wfp_armed:
+                    self._wfp_session.disarm()
+                    self._wfp_armed = False
+                return {"ok": True}
+
+        if cmd == "apply_kill_switch":
+            action = str(req.get("action") or "").strip().lower()
+            params = req.get("params") if isinstance(req.get("params"), dict) else {}
+            with self._lock:
+                wfp = self._ensure_wfp()
+                if action == "disable":
+                    wfp.disarm()
+                    self._wfp_armed = False
+                    return {"ok": True, "armed": False}
+                if action == "enable":
+                    core_path = str(params.get("core_exe_path") or (self.base_dir / "bin" / "sing-box.exe"))
+                    ok, msg = wfp.arm(
+                        core_exe_path=core_path,
+                        tun_cidr_v4=str(params.get("tun_cidr_v4") or "172.19.0.1/30"),
+                        allow_lan=bool(params.get("allow_lan", True)),
+                        extra_permit_v4_ips=list(params.get("extra_permit_v4_ips") or []),
+                        extra_app_paths=list(params.get("extra_app_paths") or []),
+                        usque_exe_paths=list(params.get("usque_exe_paths") or []),
+                    )
+                    self._wfp_armed = bool(ok)
+                    if ok:
+                        self._caller_pid = caller_pid
+                        self._start_watchdog_locked()
+                    return {"ok": ok, "armed": self._wfp_armed, "message": msg}
+                return {"ok": False, "error": "apply_kill_switch action must be 'enable' or 'disable'."}
+
+        if cmd == "repair_network":
+            with self._lock:
+                self._stop_proc_locked()
+                if self._wfp_session is not None and self._wfp_armed:
+                    self._wfp_session.disarm()
+                    self._wfp_armed = False
+            try:
+                from core.registry import AppContext
+                from core.singbox_runner import SingboxRunner
+
+                ctx = AppContext(self.base_dir, data_dir=self.runtime_dir / "repair_data")
+                runner = SingboxRunner(ctx)
+                res = runner.repair_network()
+                return {"ok": True, "details": res}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+        return {"ok": False, "error": "Unhandled command."}
+
+    def shutdown(self) -> None:
+        self._watchdog_stop.set()
+        with self._lock:
+            if self._wfp_session is not None and self._wfp_armed:
+                try:
+                    self._wfp_session.disarm()
+                except Exception:
+                    pass
+                self._wfp_armed = False
+            self._stop_proc_locked()
+
+
+class HelperPipeServer:
+    """Windows Named Pipe JSON-line RPC server with explicit DACL and peer PID/SID checks."""
+
+    def __init__(self, base_dir: Path, pipe_name: str = PIPE_NAME):
+        self.base_dir = Path(base_dir).resolve()
+        self.pipe_name = pipe_name
+        self.manager = HelperCoreManager(self.base_dir)
+        self._stop_event = threading.Event()
+
+    def _create_pipe_instance(self) -> int:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+
+        class SECURITY_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", ctypes.c_void_p),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        # Allow Authenticated Users read/write, SYSTEM & Administrators full control
+        sddl = "D:(A;;GRGW;;;AU)(A;;GA;;;SY)(A;;GA;;;BA)"
+        sd = ctypes.c_void_p(0)
+        advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p
+        ]
+        advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+        if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
+            raise OSError(f"ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {ctypes.get_last_error()}")
+
+        sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), sd, False)
+        PIPE_ACCESS_DUPLEX = 0x00000003
+        PIPE_TYPE_BYTE = 0x00000000
+        PIPE_READMODE_BYTE = 0x00000000
+        PIPE_WAIT = 0x00000000
+        PIPE_UNLIMITED_INSTANCES = 255
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        k32.CreateNamedPipeW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+            wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(SECURITY_ATTRIBUTES),
+        ]
+        k32.CreateNamedPipeW.restype = wintypes.HANDLE
+        k32.LocalFree.argtypes = [wintypes.HLOCAL]
+        try:
+            h_pipe = k32.CreateNamedPipeW(
+                self.pipe_name,
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                65536,
+                65536,
+                0,
+                ctypes.byref(sa),
+            )
+            if h_pipe == INVALID_HANDLE_VALUE or not h_pipe:
+                raise OSError(f"CreateNamedPipeW failed: {ctypes.get_last_error()}")
+            return int(h_pipe)
+        finally:
+            if sd.value:
+                k32.LocalFree(sd)
+
+    def _verify_client(self, h_pipe: int) -> tuple[bool, int, str]:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetNamedPipeClientProcessId.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetNamedPipeClientProcessId.restype = wintypes.BOOL
+        pid_val = wintypes.DWORD(0)
+        if not k32.GetNamedPipeClientProcessId(h_pipe, ctypes.byref(pid_val)):
+            return False, 0, "Failed to query client PID"
+        pid = int(pid_val.value)
+        exe_path, sid_str = _get_process_exe_and_sid(pid)
+        if not _is_valid_caller_sid(sid_str or ""):
+            return False, pid, f"Rejected caller SID: {sid_str}"
+        if not _is_trusted_caller_exe(exe_path or "", self.base_dir):
+            return False, pid, f"Rejected caller executable: {exe_path}"
+        return True, pid, "ok"
+
+    def _handle_client(self, h_pipe: int) -> None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.ReadFile.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+        ]
+        k32.ReadFile.restype = wintypes.BOOL
+        k32.WriteFile.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+        ]
+        k32.WriteFile.restype = wintypes.BOOL
+        k32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+        k32.DisconnectNamedPipe.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        try:
+            ok_auth, caller_pid, reason = self._verify_client(h_pipe)
+            if not ok_auth:
+                resp = (json.dumps({"ok": False, "error": f"Unauthorized: {reason}"}) + "\n").encode("utf-8")
+                written = wintypes.DWORD(0)
+                k32.WriteFile(h_pipe, resp, len(resp), ctypes.byref(written), None)
+                k32.FlushFileBuffers(h_pipe)
+                return
+
+            buf = bytearray()
+            chunk = ctypes.create_string_buffer(65536)
+            read_n = wintypes.DWORD(0)
+            while len(buf) <= MAX_IPC_LINE_BYTES:
+                if not k32.ReadFile(h_pipe, chunk, 65536, ctypes.byref(read_n), None) or read_n.value == 0:
+                    break
+                buf.extend(chunk.raw[: read_n.value])
+                if b"\n" in buf:
+                    break
+            if len(buf) > MAX_IPC_LINE_BYTES:
+                result = {"ok": False, "error": "Request exceeds 2 MB limit."}
+            else:
+                line = bytes(buf).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+                try:
+                    req = json.loads(line) if line else {}
+                except json.JSONDecodeError as exc:
+                    result = {"ok": False, "error": f"Invalid JSON: {exc}"}
+                else:
+                    result = self.manager.handle_request(req, caller_pid=caller_pid)
+
+            out = (json.dumps(result) + "\n").encode("utf-8")
+            written = wintypes.DWORD(0)
+            k32.WriteFile(h_pipe, out, len(out), ctypes.byref(written), None)
+            k32.FlushFileBuffers(h_pipe)
+        except Exception:
+            pass
+        finally:
+            try:
+                k32.DisconnectNamedPipe(h_pipe)
+                k32.CloseHandle(h_pipe)
+            except Exception:
+                pass
+
+    def serve_forever(self) -> None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        k32.ConnectNamedPipe.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        ERROR_PIPE_CONNECTED = 535
+
+        while not self._stop_event.is_set():
+            try:
+                h_pipe = self._create_pipe_instance()
+            except OSError:
+                if self._stop_event.wait(0.5):
+                    break
+                continue
+            connected = k32.ConnectNamedPipe(h_pipe, None)
+            if not connected and ctypes.get_last_error() != ERROR_PIPE_CONNECTED:
+                k32.CloseHandle(h_pipe)
+                continue
+            if self._stop_event.is_set():
+                k32.CloseHandle(h_pipe)
+                break
+            threading.Thread(target=self._handle_client, args=(h_pipe,), daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self.manager.shutdown()
+
+
+class HelperClient:
+    """Thin JSON-line RPC client talking to `ModBoxVPNHelper` over Named Pipe."""
+
+    def __init__(self, pipe_name: str = PIPE_NAME, timeout: float = 5.0):
+        self.pipe_name = pipe_name
+        self.timeout = timeout
+
+    def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if os.name != "nt":
+            return {"ok": False, "error": "Windows Named Pipe helper is Windows-only."}
+        raw = (json.dumps(payload) + "\n").encode("utf-8")
+        if len(raw) > MAX_IPC_LINE_BYTES:
+            return {"ok": False, "error": "IPC payload exceeds 2 MB limit."}
+        try:
+            with open(self.pipe_name, "r+b", buffering=0) as pipe:
+                pipe.write(raw)
+                line = pipe.readline()
+                if not line:
+                    return {"ok": False, "error": "Empty response from helper service."}
+                return json.loads(line.decode("utf-8", errors="replace"))
+        except OSError as exc:
+            return {"ok": False, "error": f"Helper service unavailable: {exc}", "unavailable": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def ping(self) -> dict[str, Any]:
+        return self.request({"cmd": "ping"})
+
+    def is_available(self) -> bool:
+        res = self.ping()
+        return bool(res.get("ok") and res.get("elevated"))
+
+    def start_core(self, config: dict[str, Any], *, tun: bool = True) -> dict[str, Any]:
+        return self.request({"cmd": "start_core", "config": config, "tun": bool(tun)})
+
+    def stop_core(self) -> dict[str, Any]:
+        return self.request({"cmd": "stop_core"})
+
+    def status(self) -> dict[str, Any]:
+        return self.request({"cmd": "status"})
+
+    def apply_kill_switch(self, action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self.request({"cmd": "apply_kill_switch", "action": action, "params": params or {}})
+
+    def repair_network(self) -> dict[str, Any]:
+        return self.request({"cmd": "repair_network"})
+
+
+def relaunch_elevated(args: list[str] | None = None) -> bool:
+    """Prompt UAC elevation via ShellExecuteW('runas') for portable runs without helper service."""
+    if os.name != "nt":
+        return False
+    try:
+        exe = sys.executable
+        params = " ".join(f'"{a}"' for a in (args if args is not None else sys.argv[1:]))
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
+        return int(rc) > 32
+    except Exception:
+        return False
+
+
+def run_helper_service(base_dir: Path | None = None) -> int:
+    """Entry point for `ModBoxVPN.exe --helper-service` (SCM or console fallback)."""
+    resolved_base = (
+        Path(base_dir).resolve()
+        if base_dir is not None
+        else (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent)
+    )
+    server = HelperPipeServer(resolved_base)
+
+    if os.name != "nt" or os.environ.get("MODBOX_HELPER_CONSOLE") == "1":
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            server.stop()
+        return 0
+
+    # Register with Windows Service Control Manager (SCM); fall back to direct loop if not launched by SCM
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    SERVICE_WIN32_OWN_PROCESS = 0x00000010
+    SERVICE_RUNNING = 0x00000004
+    SERVICE_STOP_PENDING = 0x00000003
+    SERVICE_STOPPED = 0x00000001
+    SERVICE_ACCEPT_STOP = 0x00000001
+    SERVICE_ACCEPT_SHUTDOWN = 0x00000004
+    SERVICE_CONTROL_STOP = 0x00000001
+    SERVICE_CONTROL_SHUTDOWN = 0x00000005
+
+    class SERVICE_STATUS(ctypes.Structure):
+        _fields_ = [
+            ("dwServiceType", wintypes.DWORD),
+            ("dwCurrentState", wintypes.DWORD),
+            ("dwControlsAccepted", wintypes.DWORD),
+            ("dwWin32ExitCode", wintypes.DWORD),
+            ("dwServiceSpecificExitCode", wintypes.DWORD),
+            ("dwCheckPoint", wintypes.DWORD),
+            ("dwWaitHint", wintypes.DWORD),
+        ]
+
+    HANDLER_FUNC = ctypes.WINFUNCTYPE(None, wintypes.DWORD)
+    SERVICE_MAIN_FUNC = ctypes.WINFUNCTYPE(None, wintypes.DWORD, ctypes.POINTER(wintypes.LPWSTR))
+
+    class SERVICE_TABLE_ENTRYW(ctypes.Structure):
+        _fields_ = [
+            ("lpServiceName", wintypes.LPWSTR),
+            ("lpServiceProc", SERVICE_MAIN_FUNC),
+        ]
+
+    status_handle = [None]
+
+    def _set_state(state: int, accepted: int = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) -> None:
+        if not status_handle[0]:
+            return
+        st = SERVICE_STATUS(SERVICE_WIN32_OWN_PROCESS, state, accepted, 0, 0, 0, 0)
+        advapi.SetServiceStatus(status_handle[0], ctypes.byref(st))
+
+    @HANDLER_FUNC
+    def _ctrl_handler(ctrl: int) -> None:
+        if ctrl in (SERVICE_CONTROL_STOP, SERVICE_CONTROL_SHUTDOWN):
+            _set_state(SERVICE_STOP_PENDING, 0)
+            server.stop()
+            _set_state(SERVICE_STOPPED, 0)
+
+    @SERVICE_MAIN_FUNC
+    def _service_main(_argc: int, _argv: Any) -> None:
+        advapi.RegisterServiceCtrlHandlerW.argtypes = [wintypes.LPCWSTR, HANDLER_FUNC]
+        advapi.RegisterServiceCtrlHandlerW.restype = wintypes.HANDLE
+        status_handle[0] = advapi.RegisterServiceCtrlHandlerW(SERVICE_NAME, _ctrl_handler)
+        _set_state(SERVICE_RUNNING)
+        try:
+            server.serve_forever()
+        finally:
+            _set_state(SERVICE_STOPPED, 0)
+
+    table = (SERVICE_TABLE_ENTRYW * 2)(
+        SERVICE_TABLE_ENTRYW(SERVICE_NAME, _service_main),
+        SERVICE_TABLE_ENTRYW(None, SERVICE_MAIN_FUNC()),
+    )
+    advapi.StartServiceCtrlDispatcherW.argtypes = [ctypes.POINTER(SERVICE_TABLE_ENTRYW)]
+    advapi.StartServiceCtrlDispatcherW.restype = wintypes.BOOL
+    if not advapi.StartServiceCtrlDispatcherW(table):
+        # ERROR_FAILED_SERVICE_CONTROLLER_CONNECT (1063) -> launched interactively
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            server.stop()
+    return 0

@@ -2504,6 +2504,10 @@ async function refreshSettings() {
   document.getElementById("eng-bypass-lan").checked = e.bypass_lan !== false;
   const insecEl = document.getElementById("eng-allow-insecure-tls");
   if (insecEl) insecEl.checked = !!e.allow_insecure_tls;
+  const sniffEl = document.getElementById("eng-protocol-sniffer");
+  if (sniffEl) sniffEl.checked = e.protocol_sniffer !== false;
+  const sniffOvEl = document.getElementById("eng-sniff-override");
+  if (sniffOvEl) sniffOvEl.checked = !!e.sniff_override_destination;
   document.getElementById("eng-stack").value = e.tun_stack || "mixed";
   document.getElementById("eng-mtu").value = e.tun_mtu || 1400;
   document.getElementById("eng-dns-strategy").value = e.dns_strategy || "ipv4_only";
@@ -3260,6 +3264,8 @@ function bindEvents() {
       tun_endpoint_independent_nat: document.getElementById("eng-einat").checked,
       bypass_lan: document.getElementById("eng-bypass-lan").checked,
       allow_insecure_tls: !!document.getElementById("eng-allow-insecure-tls")?.checked,
+      protocol_sniffer: document.getElementById("eng-protocol-sniffer") ? document.getElementById("eng-protocol-sniffer").checked : true,
+      sniff_override_destination: !!document.getElementById("eng-sniff-override")?.checked,
       tun_stack: document.getElementById("eng-stack").value,
       tun_mtu: Number(document.getElementById("eng-mtu").value || 1400),
       dns_strategy: document.getElementById("eng-dns-strategy").value,
@@ -3644,6 +3650,9 @@ async function init() {
       renderConfigsView();
     }
     populateSplitTargetSelects();
+    if (typeof initV138Features === "function") {
+      initV138Features();
+    }
     startPolling();
   } catch (err) {
     renderSidebar();
@@ -3709,4 +3718,293 @@ if (document.readyState === "loading") {
   document.addEventListener("DOMContentLoaded", bootWhenReady, { once: true });
 } else {
   bootWhenReady();
+}
+
+/* ==========================================================================
+   v1.3.8 Features: IP Quality, Presets, Wi-Fi Auto-Bypass, Hotkeys, Backup
+   ========================================================================== */
+
+let _v138Bound = false;
+
+async function initV138Features() {
+  bindV138Events();
+  syncQuickControlsFromState();
+  await Promise.allSettled([
+    loadPresetsView(false),
+    loadWifiAndHotkeysSettings(),
+  ]);
+}
+
+function syncQuickControlsFromState() {
+  const e = (state.settings && state.settings.engine) || {};
+  const tunEl = document.getElementById("qc-tun-toggle");
+  if (tunEl) tunEl.checked = e.tun_enabled !== false;
+  const sniffEl = document.getElementById("qc-sniffer-toggle");
+  if (sniffEl) sniffEl.checked = e.protocol_sniffer !== false;
+}
+
+function bindV138Events() {
+  if (_v138Bound) return;
+  _v138Bound = true;
+
+  document.getElementById("qc-tun-toggle")?.addEventListener("change", async (ev) => {
+    const enabled = !!ev.target.checked;
+    try {
+      await api().save_engine_settings({ tun_enabled: enabled });
+      if (state.settings && state.settings.engine) state.settings.engine.tun_enabled = enabled;
+      const engTun = document.getElementById("eng-tun-enabled");
+      if (engTun) engTun.checked = enabled;
+      toast(enabled ? "TUN Mode enabled. Reconnect to apply." : "TUN Mode disabled (System Proxy). Reconnect to apply.");
+    } catch (err) {
+      toast(`TUN toggle failed: ${err?.message || err}`, true);
+    }
+  });
+
+  document.getElementById("qc-sniffer-toggle")?.addEventListener("change", async (ev) => {
+    const enabled = !!ev.target.checked;
+    try {
+      await api().save_engine_settings({ protocol_sniffer: enabled });
+      if (state.settings && state.settings.engine) state.settings.engine.protocol_sniffer = enabled;
+      const engSniff = document.getElementById("eng-protocol-sniffer");
+      if (engSniff) engSniff.checked = enabled;
+      toast(enabled ? "Protocol Sniffer enabled." : "Protocol Sniffer disabled.");
+    } catch (err) {
+      toast(`Sniffer toggle failed: ${err?.message || err}`, true);
+    }
+  });
+
+  document.getElementById("btn-dash-ip-quality")?.addEventListener("click", () => runIpQualityCheck());
+  document.getElementById("btn-ipq-close")?.addEventListener("click", () => {
+    document.getElementById("dash-ip-quality-card")?.classList.add("hidden");
+  });
+
+  document.getElementById("btn-qc-open-presets")?.addEventListener("click", () => {
+    if (typeof switchTab === "function") switchTab("tab-split");
+    loadPresetsView(false);
+  });
+  document.getElementById("btn-presets-refresh")?.addEventListener("click", () => loadPresetsView(true));
+
+  document.getElementById("qc-wifi-toggle")?.addEventListener("change", async (ev) => {
+    if (!isModuleLoaded("wifi_monitor")) return;
+    const cur = await callMod("wifi_get_config");
+    const res = await callMod("wifi_save_config", [{
+      enabled: !!ev.target.checked,
+      bypass_ssids: (cur && cur.bypass_ssids) || [],
+      auto_reconnect: cur ? cur.auto_reconnect !== false : true,
+    }]);
+    if (res && res.ok !== false) {
+      renderWifiSettings(res);
+      toast(ev.target.checked ? "Wi-Fi Auto-Bypass enabled." : "Wi-Fi Auto-Bypass disabled.");
+    }
+  });
+
+  document.getElementById("btn-wifi-add-current")?.addEventListener("click", async () => {
+    if (!isModuleLoaded("wifi_monitor")) return;
+    const res = await callMod("wifi_add_current_ssid");
+    if (res && res.ok !== false) {
+      renderWifiSettings(res);
+      toast(`Added current Wi-Fi (${res.current_ssid || ""}) to trusted list.`);
+    } else {
+      toast((res && res.error) || "No active Wi-Fi network detected.", true);
+    }
+  });
+
+  document.getElementById("btn-wifi-save")?.addEventListener("click", async () => {
+    if (!isModuleLoaded("wifi_monitor")) return;
+    const payload = {
+      enabled: !!document.getElementById("wifi-enabled")?.checked,
+      auto_reconnect: !!document.getElementById("wifi-auto-reconnect")?.checked,
+      bypass_ssids: document.getElementById("wifi-ssids")?.value || "",
+    };
+    const res = await callMod("wifi_save_config", [payload]);
+    if (res && res.ok !== false) {
+      renderWifiSettings(res);
+      toast("Wi-Fi Auto-Bypass rules saved.");
+    } else {
+      toast((res && res.error) || "Failed to save Wi-Fi rules.", true);
+    }
+  });
+
+  document.getElementById("btn-hk-save")?.addEventListener("click", async () => {
+    if (!isModuleLoaded("hotkeys")) return;
+    const payload = {
+      enabled: !!document.getElementById("hk-enabled")?.checked,
+      toggle_vpn: (document.getElementById("hk-toggle-vpn")?.value || "").trim(),
+      toggle_tun: (document.getElementById("hk-toggle-tun")?.value || "").trim(),
+    };
+    const res = await callMod("hotkeys_save_config", [payload]);
+    if (res && res.ok !== false) {
+      renderHotkeysSettings(res);
+      toast("Global hotkeys saved.");
+    } else {
+      toast((res && res.error) || "Invalid hotkey combination.", true);
+    }
+  });
+
+  document.getElementById("btn-backup-export")?.addEventListener("click", () => doBackupExport());
+  document.getElementById("btn-backup-import")?.addEventListener("click", () => doBackupImport());
+  document.getElementById("btn-qc-export")?.addEventListener("click", () => doBackupExport());
+  document.getElementById("btn-qc-import")?.addEventListener("click", () => doBackupImport());
+}
+
+async function runIpQualityCheck() {
+  if (!isModuleLoaded("ip_quality")) {
+    toast("IP Quality module is not loaded.", true);
+    return;
+  }
+  const btn = document.getElementById("btn-dash-ip-quality");
+  const badge = document.getElementById("dash-ip-quality-badge");
+  if (btn) btn.disabled = true;
+  if (badge) badge.textContent = "Checking IP & services...";
+  try {
+    const res = await callMod("ip_quality_check");
+    renderIpQualityReport(res);
+  } catch (err) {
+    toast(`IP Quality check failed: ${err?.message || err}`, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderIpQualityReport(res) {
+  const card = document.getElementById("dash-ip-quality-card");
+  const badge = document.getElementById("dash-ip-quality-badge");
+  const pill = document.getElementById("ipq-risk-pill");
+  const metaGrid = document.getElementById("ipq-meta-grid");
+  const checksGrid = document.getElementById("ipq-checks-grid");
+  if (!res || res.ok === false) {
+    if (badge) badge.textContent = (res && res.error) || "Check failed";
+    toast((res && res.error) || "IP Quality check failed.", true);
+    return;
+  }
+  if (card) card.classList.remove("hidden");
+  const lvl = (res.risk_level || "medium").toLowerCase();
+  if (badge) badge.textContent = `${res.ip || "?"} • ${res.country_code || "?"} • Risk ${res.risk_score ?? "?"}/100`;
+  if (pill) {
+    pill.textContent = `Risk ${res.risk_score ?? "?"}/100 (${lvl.toUpperCase()})`;
+    pill.className = "pill " + (lvl === "low" ? "green" : lvl === "high" ? "red" : "accent");
+  }
+  if (metaGrid) {
+    metaGrid.innerHTML = [
+      { label: "Exit IP", val: res.ip || "--" },
+      { label: "Location", val: `${res.country || "--"} ${res.country_code ? `(${res.country_code})` : ""}` },
+      { label: "ASN / Org", val: `${res.asn || ""} ${res.org || "--"}`.trim() },
+      { label: "IP Type", val: `${(res.ip_type || "unknown").toUpperCase()} (${res.source || ""})` },
+    ].map((m) => `<div class="ipq-meta-item"><div class="ipq-meta-label">${escapeHtml(m.label)}</div><div class="ipq-meta-val ltr-val">${escapeHtml(m.val)}</div></div>`).join("");
+  }
+  if (checksGrid) {
+    const c = res.checks || {};
+    const badgeClass = (v) => (v === "clean" || v === "accessible" || v === "full" ? "ipq-badge-ok" : v === "originals" || v === "captcha" ? "ipq-badge-warn" : "ipq-badge-bad");
+    const items = [
+      { name: "Google", val: c.google_captcha || "error" },
+      { name: "ChatGPT", val: c.chatgpt || "error" },
+      { name: "Netflix", val: c.netflix || "error" },
+      { name: "YouTube", val: c.youtube || "error" },
+    ];
+    checksGrid.innerHTML = items.map((it) => `<div class="ipq-check-chip"><span>${escapeHtml(it.name)}</span><span class="${badgeClass(it.val)}">${escapeHtml(it.val.toUpperCase())}</span></div>`).join("");
+  }
+}
+
+async function loadPresetsView(forceRefresh) {
+  if (!isModuleLoaded("presets_client")) return;
+  const res = await callMod(forceRefresh ? "presets_refresh" : "presets_list");
+  if (!res || res.ok === false) return;
+  const grid = document.getElementById("split-presets-grid");
+  const hint = document.getElementById("presets-meta-hint");
+  const dashBadge = document.getElementById("dash-presets-badge");
+  const presets = res.presets || [];
+  const activeCount = presets.filter((p) => p.active).length;
+  if (hint) hint.textContent = `v${res.version || 1} • ${activeCount}/${presets.length} active`;
+  if (dashBadge) dashBadge.textContent = activeCount > 0 ? `${activeCount} active / ${presets.length} presets` : `${presets.length} presets ready`;
+  if (!grid) return;
+  const isAr = window.I18N && window.I18N.effective === "ar";
+  grid.innerHTML = presets.map((p) => {
+    const label = (isAr && p.name_ar) ? p.name_ar : (p.name || p.id);
+    const act = (p.default_action || "proxy").toUpperCase();
+    return `<button type="button" class="preset-card ${p.active ? "active" : ""}" data-preset-id="${escapeHtml(p.id)}">
+      <span class="preset-icon">${escapeHtml(p.icon || "⚡")}</span>
+      <span class="preset-info">
+        <span class="preset-name">${escapeHtml(label)}</span>
+        <span class="preset-meta">${escapeHtml(act)} • ${(p.domains || []).length} domains</span>
+      </span>
+    </button>`;
+  }).join("");
+  grid.querySelectorAll(".preset-card").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pid = btn.getAttribute("data-preset-id");
+      const r = await callMod("presets_toggle", [pid]);
+      if (r && r.ok !== false) {
+        toast(r.active ? `Enabled preset '${pid}'.` : `Disabled preset '${pid}'.`);
+        await loadPresetsView(false);
+        if (typeof renderSplitTunnel === "function") renderSplitTunnel();
+      } else {
+        toast((r && r.error) || "Failed to toggle preset.", true);
+      }
+    });
+  });
+}
+
+async function loadWifiAndHotkeysSettings() {
+  if (isModuleLoaded("wifi_monitor")) {
+    const w = await callMod("wifi_get_config");
+    if (w && w.ok !== false) renderWifiSettings(w);
+  }
+  if (isModuleLoaded("hotkeys")) {
+    const h = await callMod("hotkeys_get_config");
+    if (h && h.ok !== false) renderHotkeysSettings(h);
+  }
+}
+
+function renderWifiSettings(w) {
+  const enEl = document.getElementById("wifi-enabled");
+  if (enEl) enEl.checked = !!w.enabled;
+  const qcEl = document.getElementById("qc-wifi-toggle");
+  if (qcEl) qcEl.checked = !!w.enabled;
+  const recEl = document.getElementById("wifi-auto-reconnect");
+  if (recEl) recEl.checked = w.auto_reconnect !== false;
+  const listEl = document.getElementById("wifi-ssids");
+  if (listEl) listEl.value = (w.bypass_ssids || []).join("\n");
+  const curText = w.current_ssid ? `Wi-Fi: ${w.current_ssid}` : "No Wi-Fi detected";
+  const badge = document.getElementById("wifi-current-ssid");
+  if (badge) badge.textContent = curText;
+  const dashBadge = document.getElementById("dash-wifi-ssid");
+  if (dashBadge) dashBadge.textContent = curText;
+}
+
+function renderHotkeysSettings(h) {
+  const enEl = document.getElementById("hk-enabled");
+  if (enEl) enEl.checked = h.enabled !== false;
+  const vpnEl = document.getElementById("hk-toggle-vpn");
+  if (vpnEl) vpnEl.value = h.toggle_vpn || "";
+  const tunEl = document.getElementById("hk-toggle-tun");
+  if (tunEl) tunEl.value = h.toggle_tun || "";
+  const dashBadge = document.getElementById("dash-hk-badge");
+  if (dashBadge) dashBadge.textContent = (h.enabled !== false && h.toggle_vpn) ? h.toggle_vpn : "Hotkeys off";
+}
+
+async function doBackupExport() {
+  if (!isModuleLoaded("backup_restore")) {
+    toast("Backup module is not loaded.", true);
+    return;
+  }
+  const res = await callMod("backup_export_file");
+  if (res && res.ok) {
+    toast(`Backup exported to ${res.path}`);
+  } else if (res && !res.cancelled) {
+    toast(res.error || "Backup export failed.", true);
+  }
+}
+
+async function doBackupImport() {
+  if (!isModuleLoaded("backup_restore")) {
+    toast("Backup module is not loaded.", true);
+    return;
+  }
+  const res = await callMod("backup_import_file");
+  if (res && res.ok) {
+    toast(`Backup restored (${(res.restored || []).join(", ")}). Reloading...`);
+    setTimeout(() => window.location.reload(), 800);
+  } else if (res && !res.cancelled) {
+    toast(res.error || "Backup import failed.", true);
+  }
 }

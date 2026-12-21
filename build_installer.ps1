@@ -33,6 +33,12 @@ if (-not $IngestKey) {
     throw 'MODBOX_LOG_INGEST_KEY is blank. Set $env:MODBOX_LOG_INGEST_KEY or populate gitignored .env.build before building.'
 }
 
+$SingBoxBin = Join-Path $Root 'bin\sing-box.exe'
+if (-not (Test-Path $SingBoxBin)) { throw "bin\sing-box.exe not found at $SingBoxBin" }
+$SingBoxSha = (Get-FileHash -Path $SingBoxBin -Algorithm SHA256).Hash.ToLowerInvariant()
+Set-Content -Path (Join-Path $Root 'bin\sing-box.sha256') -Value "$SingBoxSha  sing-box.exe" -Encoding ASCII -NoNewline
+Write-Host "Generated bin\sing-box.sha256 ($($SingBoxSha.Substring(0, 12))...)" -ForegroundColor DarkCyan
+
 Write-Host '[2/4] Building ModBoxVPN.exe with PyInstaller...' -ForegroundColor Cyan
 if (Test-Path dist\ModBoxVPN) { Remove-Item -Recurse -Force dist\ModBoxVPN }
 if (Test-Path build\modbox) { Remove-Item -Recurse -Force build\modbox }

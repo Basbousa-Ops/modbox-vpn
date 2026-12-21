@@ -1605,13 +1605,13 @@ def build_singbox_config(
     if limiter_in_port is not None:
         # Traffic from limiter-in was already filtered & sniffed on tun-in; fast-path straight to proxy-out
         rules.append({"inbound": ["limiter-in"], "outbound": proxy_tag})
-    rules.extend(
-        [
-            {"port": 53, "action": "hijack-dns"},
-            {"action": "sniff"},
-            {"protocol": "dns", "action": "hijack-dns"},
-        ]
-    )
+    rules.append({"port": 53, "action": "hijack-dns"})
+    if bool(engine.get("protocol_sniffer", True)):
+        sniff_rule: dict[str, Any] = {"action": "sniff"}
+        if bool(engine.get("sniff_override_destination", False)):
+            sniff_rule["override_destination"] = True
+        rules.append(sniff_rule)
+    rules.append({"protocol": "dns", "action": "hijack-dns"})
 
     if has_masque:
         # Always bypass TUN & QUIC block for usque.exe and MASQUE endpoints so UDP/443 never loops

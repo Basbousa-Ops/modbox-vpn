@@ -42,6 +42,8 @@ DEFAULT_ENGINE_SETTINGS: dict[str, Any] = {
     "gaming_udp_fastpath": "off",
     "clean_leak_guard": True,
     "vless_reality_xudp": True,
+    "protocol_sniffer": True,
+    "sniff_override_destination": False,
 }
 
 DEFAULT_UI_SETTINGS: dict[str, Any] = {

@@ -1,6 +1,6 @@
 {
   "app_name": "ModBox VPN",
-  "version": "1.3.7",
+  "version": "1.3.8",
   "description": "Clean-room sing-box VPN client with built-in features and in-app self-updater.",
   "modules": [
     {
@@ -110,6 +110,61 @@
       "class_name": "UpdaterModule",
       "tab_id": null,
       "icon": "refresh",
+      "core_required": false,
+      "enabled": true
+    },
+    {
+      "id": "ip_quality",
+      "name": "IP Quality & Risk Checker",
+      "description": "1-click IP intelligence, risk score, and Google Captcha / ChatGPT / Netflix / YouTube reachability probes.",
+      "module_path": "modules.ip_quality",
+      "class_name": "IpQualityModule",
+      "tab_id": null,
+      "icon": "shield-check",
+      "core_required": false,
+      "enabled": true
+    },
+    {
+      "id": "wifi_monitor",
+      "name": "Wi-Fi SSID Auto-Bypass",
+      "description": "Automatically pause or resume VPN when joining trusted Wi-Fi SSIDs.",
+      "module_path": "modules.wifi_monitor",
+      "class_name": "WifiMonitorModule",
+      "tab_id": null,
+      "icon": "wifi",
+      "core_required": false,
+      "enabled": true
+    },
+    {
+      "id": "presets_client",
+      "name": "Remote Service Presets",
+      "description": "Sync and toggle curated remote service split-tunnel presets with offline caching.",
+      "module_path": "modules.presets_client",
+      "class_name": "PresetsClientModule",
+      "tab_id": null,
+      "icon": "layers",
+      "core_required": false,
+      "enabled": true
+    },
+    {
+      "id": "hotkeys",
+      "name": "Global Hotkeys",
+      "description": "System-wide Win32 keyboard shortcuts to toggle VPN connection and TUN mode.",
+      "module_path": "modules.hotkeys",
+      "class_name": "HotkeysModule",
+      "tab_id": null,
+      "icon": "keyboard",
+      "core_required": false,
+      "enabled": true
+    },
+    {
+      "id": "backup_restore",
+      "name": "Backup & Restore",
+      "description": "1-click cross-platform export and validated import of profiles, split-tunnel rules, and settings.",
+      "module_path": "modules.backup_restore",
+      "class_name": "BackupRestoreModule",
+      "tab_id": null,
+      "icon": "archive",
       "core_required": false,
       "enabled": true
     }

@@ -26,7 +26,7 @@ def test_full_api_bridge_workflow(tmp_path):
         boot = api.bootstrap()
         assert boot["app_name"] == "ModBox VPN"
         assert "sing-box" in boot["core_version"].lower()
-        assert len(boot["modules"]) == 10
+        assert len(boot["modules"]) == 15
         assert all(m["loaded"] for m in boot["modules"])
 
         # Import a VLESS REALITY link via JS API
