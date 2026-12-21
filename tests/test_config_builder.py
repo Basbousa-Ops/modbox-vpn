@@ -1380,3 +1380,27 @@ def test_limiter_dedicated_inbound_fast_path_passes_singbox_check(tmp_path):
         for r in rules
     )
     _singbox_check_all_cores(tmp_path, cfg)
+
+
+def test_tun_auto_route_always_true_and_strict_insecure_defaults(tmp_path):
+    """TUN auto_route must always be True even if False is passed, and strict_route & tls.insecure default ON."""
+    matching_tls_profile = parse_share_uri(
+        "vless://11111111-2222-3333-4444-555555555555@node.example.net:443"
+        "?encryption=none&security=tls&sni=node.example.net&type=tcp#MatchingTLS"
+    )
+    eng_unset = dict(DEFAULT_ENGINE_SETTINGS)
+    eng_unset["tun_auto_route"] = False
+    eng_unset.pop("tun_strict_route", None)
+    eng_unset.pop("allow_insecure_tls", None)
+
+    cfg = build_singbox_config(
+        profile=matching_tls_profile,
+        engine=eng_unset,
+        resolved_server_ips=["203.0.113.10"],
+    )
+    tun = cfg["inbounds"][0]
+    assert tun["type"] == "tun"
+    assert tun["auto_route"] is True
+    assert tun["strict_route"] is True
+    assert cfg["outbounds"][0]["tls"]["insecure"] is True
+    _singbox_check(tmp_path, cfg)

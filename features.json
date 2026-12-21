@@ -1,6 +1,6 @@
 {
   "app_name": "ModBox VPN",
-  "version": "1.3.9",
+  "version": "1.3.10",
   "description": "Clean-room sing-box VPN client with built-in features and in-app self-updater.",
   "modules": [
     {
@@ -125,17 +125,6 @@
       "enabled": true
     },
     {
-      "id": "wifi_monitor",
-      "name": "Wi-Fi SSID Auto-Bypass",
-      "description": "Automatically pause or resume VPN when joining trusted Wi-Fi SSIDs.",
-      "module_path": "modules.wifi_monitor",
-      "class_name": "WifiMonitorModule",
-      "tab_id": null,
-      "icon": "wifi",
-      "core_required": false,
-      "enabled": true
-    },
-    {
       "id": "presets_client",
       "name": "Remote Service Presets",
       "description": "Sync and toggle curated remote service split-tunnel presets with offline caching.",
@@ -143,17 +132,6 @@
       "class_name": "PresetsClientModule",
       "tab_id": null,
       "icon": "layers",
-      "core_required": false,
-      "enabled": true
-    },
-    {
-      "id": "hotkeys",
-      "name": "Global Hotkeys",
-      "description": "System-wide Win32 keyboard shortcuts to toggle VPN connection and TUN mode.",
-      "module_path": "modules.hotkeys",
-      "class_name": "HotkeysModule",
-      "tab_id": null,
-      "icon": "keyboard",
       "core_required": false,
       "enabled": true
     },

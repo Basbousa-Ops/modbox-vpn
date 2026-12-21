@@ -6,13 +6,17 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
+from app import ApiBridge
+from core.config_builder import build_singbox_config
 from core.registry import AppContext, ModuleRegistry
+from core.singbox_runner import SingboxRunner
 from modules.backup_restore import BackupRestoreModule, validate_backup_envelope
-from modules.hotkeys import HotkeysModule, parse_hotkey_combo
+from modules.configs import parse_share_uri
 from modules.ip_quality import IpQualityModule, _parse_ipapi, _parse_iplocate
 from modules.presets_client import PresetsClientModule
 from modules.split_tunnel import SplitTunnelModule
-from modules.wifi_monitor import WifiMonitorModule
 
 
 class _DummyRunner:
@@ -103,22 +107,6 @@ def test_ip_quality_parsers_and_check(tmp_path: Path):
     assert res["checks"]["youtube"] == "accessible"
 
 
-def test_wifi_monitor_auto_bypass_and_reconnect(tmp_path: Path):
-    ctx, runner, bridge = _make_ctx(tmp_path, running=True)
-    mod = WifiMonitorModule(ctx, {"id": "wifi_monitor", "name": "Wi-Fi"})
-    mod.save_config({"enabled": True, "bypass_ssids": ["Home_5G"], "auto_reconnect": True})
-
-    r1 = mod.evaluate_ssid("Home_5G")
-    assert r1["action"] == "bypassed"
-    assert runner.is_running is False
-    assert bridge.disconnect_calls == 1
-
-    r2 = mod.evaluate_ssid("Cafe_Public")
-    assert r2["action"] == "reconnected"
-    assert runner.is_running is True
-    assert bridge.connect_calls == 1
-
-
 def test_presets_client_toggle_into_split_tunnel(tmp_path: Path):
     ctx, _, _ = _make_ctx(tmp_path)
     split_mod = SplitTunnelModule(ctx, {"id": "split_tunnel", "name": "Split"})
@@ -161,22 +149,6 @@ def test_presets_client_toggle_into_split_tunnel(tmp_path: Path):
     assert not any(w["note"] == "preset:youtube" for w in split_data2["websites"])
 
 
-def test_hotkeys_parser_and_config(tmp_path: Path):
-    parsed = parse_hotkey_combo("Ctrl+Shift+M")
-    assert parsed is not None
-    assert parsed[1] == ord("M")
-    assert parse_hotkey_combo("InvalidKeyNameXYZ") is None
-
-    ctx, _, _ = _make_ctx(tmp_path)
-    mod = HotkeysModule(ctx, {"id": "hotkeys", "name": "Hotkeys"})
-    bad = mod.save_config({"enabled": False, "toggle_vpn": "NotAKey"})
-    assert bad["ok"] is False
-    good = mod.save_config({"enabled": False, "toggle_vpn": "Ctrl+Shift+M", "toggle_tun": "Ctrl+Shift+T"})
-    assert good["ok"] is True
-    assert good["toggle_vpn"] == "Ctrl+Shift+M"
-    assert good["toggle_tun"] == "Ctrl+Shift+T"
-
-
 def test_backup_restore_roundtrip_and_validation(tmp_path: Path):
     ok, err = validate_backup_envelope({"format": "wrong", "schema_version": 1, "data": {}})
     assert ok is False and err
@@ -190,6 +162,8 @@ def test_backup_restore_roundtrip_and_validation(tmp_path: Path):
     assert env["format"] == "modbox-vpn-backup"
     assert env["schema_version"] == 1
     assert env["platform"] == "windows"
+    assert "wifi_rules" not in env["data"]
+    assert "hotkeys" not in env["data"]
 
     # Modify setting then restore
     ctx.settings_store.update({"engine": {"tun_mtu": 1500}})
@@ -197,3 +171,248 @@ def test_backup_restore_roundtrip_and_validation(tmp_path: Path):
     res = mod.import_backup_json(json.dumps(env))
     assert res["ok"] is True
     assert ctx.settings_store.load()["engine"]["tun_mtu"] == 1380
+
+
+def test_backup_restore_ignores_legacy_wifi_hotkeys_and_forces_auto_route(tmp_path: Path):
+    ctx, _, _ = _make_ctx(tmp_path)
+    mod = BackupRestoreModule(ctx, {"id": "backup_restore", "name": "Backup"})
+    legacy_env = {
+        "format": "modbox-vpn-backup",
+        "schema_version": 1,
+        "platform": "windows",
+        "app_version": "1.3.9",
+        "data": {
+            "wifi_rules": {"enabled": True, "bypass_ssids": ["Home_5G"]},
+            "hotkeys": {"enabled": True, "toggle_vpn": "Ctrl+Shift+M"},
+            "settings": {
+                "wifi_bypass": {"enabled": True, "bypass_ssids": ["Office"]},
+                "hotkeys": {"toggle_tun": "Ctrl+Shift+T"},
+                "engine": {
+                    "tun_mtu": 1360,
+                    "tun_auto_route": False,
+                    "tun_strict_route": False,
+                    "allow_insecure_tls": False,
+                },
+            },
+        },
+    }
+    res = mod.import_backup_json(legacy_env)
+    assert res["ok"] is True
+    assert "wifi_rules" not in res["restored"]
+    assert "hotkeys" not in res["restored"]
+    # Input dict must not be mutated in-place
+    assert legacy_env["data"]["settings"]["engine"]["tun_auto_route"] is False
+    loaded = ctx.settings_store.load()
+    assert loaded["engine"]["tun_mtu"] == 1360
+    assert loaded["engine"]["tun_auto_route"] is True
+    assert loaded["settings_migration_v1310"] is True
+
+
+def test_app_context_merge_bundled_features_prunes_removed_modules(tmp_path: Path):
+    install_dir = tmp_path / "install"
+    user_dir = tmp_path / "user"
+    install_dir.mkdir()
+    user_dir.mkdir()
+
+    bundled = {
+        "app_name": "ModBox VPN",
+        "version": "1.3.10",
+        "modules": [
+            {"id": "configs", "enabled": True, "module_path": "modules.configs", "class_name": "ConfigsModule"},
+            {"id": "ip_quality", "enabled": True, "module_path": "modules.ip_quality", "class_name": "IpQualityModule"},
+        ],
+    }
+    existing_user = {
+        "app_name": "ModBox VPN",
+        "version": "1.3.9",
+        "modules": [
+            {"id": "configs", "enabled": False, "module_path": "modules.configs", "class_name": "ConfigsModule"},
+            {"id": "wifi_monitor", "enabled": True, "module_path": "modules.wifi_monitor", "class_name": "WifiMonitorModule"},
+            {"id": "hotkeys", "enabled": True, "module_path": "modules.hotkeys", "class_name": "HotkeysModule"},
+        ],
+    }
+    (install_dir / "features.json").write_text(json.dumps(bundled), encoding="utf-8")
+    user_features = user_dir / "features.json"
+    user_features.write_text(json.dumps(existing_user), encoding="utf-8")
+
+    AppContext(install_dir, data_dir=user_dir / "data", features_path=user_features)
+    merged = json.loads(user_features.read_text(encoding="utf-8"))
+    by_id = {m["id"]: m for m in merged["modules"]}
+    assert "wifi_monitor" not in by_id
+    assert "hotkeys" not in by_id
+    assert set(by_id) == {"configs", "ip_quality"}
+    assert by_id["configs"]["enabled"] is False
+    assert merged["version"] == "1.3.10"
+
+
+@pytest.mark.parametrize(
+    "corrupt_settings",
+    [
+        {"engine": "bad", "ui": ["bad"]},
+        {"engine": None, "ui": "bad"},
+        {"engine": ["bad"], "ui": None},
+        {"engine": 123, "ui": {"language": "ar"}},
+        {"engine": {"tun_mtu": 1350, "tun_auto_route": False}, "ui": ["bad"]},
+    ],
+)
+def test_backup_restore_drops_corrupted_non_dict_settings(tmp_path: Path, corrupt_settings: dict):
+    ctx, runner, _ = _make_ctx(tmp_path)
+    ctx.settings_store.update({
+        "engine": {"tun_mtu": 1410, "tun_strict_route": False},
+        "ui": {"language": "en", "theme": "obsidian-gold"},
+    })
+    mod = BackupRestoreModule(ctx, {"id": "backup_restore", "name": "Backup"})
+    env = {
+        "format": "modbox-vpn-backup",
+        "schema_version": 1,
+        "platform": "windows",
+        "app_version": "1.3.10",
+        "data": {"settings": corrupt_settings},
+    }
+
+    res = mod.import_backup_json(json.dumps(env))
+    assert res["ok"] is True
+    assert "settings" in res["restored"]
+
+    on_disk = json.loads((ctx.data_dir / "settings.json").read_text(encoding="utf-8"))
+    assert isinstance(on_disk["engine"], dict)
+    assert isinstance(on_disk["ui"], dict)
+    assert on_disk["settings_migration_v1310"] is True
+
+    if not isinstance(corrupt_settings.get("engine"), dict):
+        assert on_disk["engine"]["tun_mtu"] == 1410
+        assert on_disk["engine"]["tun_strict_route"] is False
+    else:
+        assert on_disk["engine"]["tun_mtu"] == 1350
+        assert on_disk["engine"]["tun_auto_route"] is True
+
+    if not isinstance(corrupt_settings.get("ui"), dict):
+        assert on_disk["ui"]["language"] == "en"
+        assert on_disk["ui"]["theme"] == "obsidian-gold"
+    else:
+        assert on_disk["ui"]["language"] == "ar"
+
+    api = ApiBridge(ctx, runner, ctx.registry, lambda: None)
+    loaded = api.get_settings()
+    assert isinstance(loaded["engine"], dict)
+    assert isinstance(loaded["ui"], dict)
+    assert loaded["settings_migration_v1310"] is True
+    assert api.get_language()["preference"] in ("auto", "en", "ar")
+
+    profile = parse_share_uri(
+        "vless://11111111-2222-3333-4444-555555555555@example.com:10410"
+        "?encryption=none&flow=xtls-rprx-vision&security=reality&sni=ea.com"
+        "&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=1a2b3c&type=tcp#TestNode"
+    )
+    cfg = build_singbox_config(profile=profile, engine=loaded["engine"], resolved_server_ips=["203.0.113.10"])
+    assert cfg["inbounds"][0]["type"] == "tun"
+    assert cfg["inbounds"][0]["auto_route"] is True
+
+
+@pytest.mark.parametrize("bad_tun_mtu", ["bad", True])
+def test_backup_restore_sanitizes_malformed_nested_subkeys(tmp_path: Path, bad_tun_mtu):
+    ctx, _, _ = _make_ctx(tmp_path)
+    ctx.settings_store.update({
+        "engine": {
+            "core_path": "",
+            "dns_strategy": "prefer_ipv4",
+            "tun_mtu": 1410,
+            "mixed_port": 12082,
+            "clash_api_port": 19091,
+            "dns_cache_capacity": 1024,
+            "tun_enabled": True,
+            "tun_strict_route": True,
+            "log_level": "info",
+        },
+        "ui": {
+            "theme": "obsidian-gold",
+            "language": "en",
+            "accent": "#e5b84b",
+        },
+    })
+    mod = BackupRestoreModule(ctx, {"id": "backup_restore", "name": "Backup"})
+    env = {
+        "format": "modbox-vpn-backup",
+        "schema_version": 1,
+        "platform": "windows",
+        "app_version": "1.3.10",
+        "data": {
+            "settings": {
+                "engine": {
+                    "core_path": 123,
+                    "dns_strategy": ["ipv4_only"],
+                    "tun_mtu": bad_tun_mtu,
+                    "mixed_port": None,
+                    "clash_api_port": {"p": 1},
+                    "dns_cache_capacity": "bad",
+                    "tun_enabled": "yes",
+                    "tun_auto_route": "bad",
+                    "tun_strict_route": False,
+                    "log_level": "debug",
+                },
+                "ui": {
+                    "theme": 999,
+                    "language": ["en"],
+                    "accent": "#ffffff",
+                },
+            }
+        },
+    }
+
+    res = mod.import_backup_json(env)
+    assert res["ok"] is True
+    assert "settings" in res["restored"]
+    # Input envelope must not be mutated in-place
+    assert env["data"]["settings"]["engine"]["core_path"] == 123
+    assert env["data"]["settings"]["engine"]["tun_auto_route"] == "bad"
+
+    loaded = ctx.settings_store.load()
+    eng = loaded["engine"]
+    ui = loaded["ui"]
+
+    # Malformed subkeys dropped -> existing/default types preserved
+    assert isinstance(eng["core_path"], str) and eng["core_path"] == ""
+    assert isinstance(eng["dns_strategy"], str) and eng["dns_strategy"] == "prefer_ipv4"
+    assert type(eng["tun_mtu"]) is int and eng["tun_mtu"] == 1410
+    assert type(eng["mixed_port"]) is int and eng["mixed_port"] == 12082
+    assert type(eng["clash_api_port"]) is int and eng["clash_api_port"] == 19091
+    assert type(eng["dns_cache_capacity"]) is int and eng["dns_cache_capacity"] == 1024
+    assert isinstance(eng["tun_enabled"], bool) and eng["tun_enabled"] is True
+    assert isinstance(ui["theme"], str) and ui["theme"] == "obsidian-gold"
+    assert isinstance(ui["language"], str) and ui["language"] == "en"
+
+    # Valid subkeys preserved + forced v1.3.10 invariants
+    assert eng["tun_strict_route"] is False
+    assert eng["log_level"] == "debug"
+    assert ui["accent"] == "#ffffff"
+    assert eng["tun_auto_route"] is True
+    assert loaded["settings_migration_v1310"] is True
+
+    # Downstream consumers remain crash-free
+    runner = SingboxRunner(ctx)
+    ctx.runner = runner
+    core_ver = runner.get_core_version()
+    assert isinstance(core_ver, str) and core_ver != ""
+
+    api = ApiBridge(ctx, runner, ctx.registry, lambda: None)
+    profile = parse_share_uri(
+        "vless://11111111-2222-3333-4444-555555555555@example.com:10410"
+        "?encryption=none&flow=xtls-rprx-vision&security=reality&sni=ea.com"
+        "&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=1a2b3c&type=tcp#TestNode"
+    )
+    preview_cfg = api._build_preview_config(
+        profile,
+        clash_secret="***PREVIEW***",
+        resolved_server_ips=["203.0.113.10"],
+    )
+    direct_cfg = build_singbox_config(
+        profile=profile,
+        engine=loaded["engine"],
+        resolved_server_ips=["203.0.113.10"],
+    )
+    for cfg in (preview_cfg, direct_cfg):
+        assert cfg["inbounds"][0]["type"] == "tun"
+        assert cfg["inbounds"][0]["mtu"] == 1410
+        assert cfg["inbounds"][0]["auto_route"] is True
+        assert cfg["inbounds"][0]["strict_route"] is False
+        assert cfg["log"]["level"] == "debug"

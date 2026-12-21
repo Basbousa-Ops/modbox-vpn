@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import datetime
 import json
 import os
@@ -9,6 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from core.registry import DEFAULT_ENGINE_SETTINGS, DEFAULT_SETTINGS, DEFAULT_UI_SETTINGS
 from modules.base import BaseModule
 
 
@@ -54,7 +56,7 @@ def validate_backup_envelope(payload: Any) -> tuple[bool, str | None]:
 
 
 class BackupRestoreModule(BaseModule):
-    """1-click export/import of ModBox VPN settings, profiles, split tunnel, Wi-Fi rules, and hotkeys."""
+    """1-click export/import of ModBox VPN settings, profiles, and split tunnel rules."""
 
     module_id = "backup_restore"
     display_name = "Backup & Restore"
@@ -62,7 +64,7 @@ class BackupRestoreModule(BaseModule):
     def build_backup_envelope(self) -> dict[str, Any]:
         data_dir = self.ctx.data_dir
         manifest = self.ctx.registry.get_manifest() if self.ctx.registry else {}
-        app_version = str(manifest.get("version") or "1.3.9")
+        app_version = str(manifest.get("version") or "1.3.10")
 
         profiles_doc = _read_json_safe(data_dir / "profiles.json", {})
         profiles = profiles_doc.get("profiles", []) if isinstance(profiles_doc, dict) else []
@@ -70,11 +72,6 @@ class BackupRestoreModule(BaseModule):
 
         split_tunnel = _read_json_safe(data_dir / "split_tunnel.json", {})
         settings = self.ctx.settings_store.load()
-        wifi_rules = _read_json_safe(
-            data_dir / "wifi_rules.json",
-            {"enabled": False, "bypass_ssids": [], "auto_reconnect": True},
-        )
-        hotkeys = _read_json_safe(data_dir / "hotkeys.json", {})
         kill_switch = _read_json_safe(data_dir / "kill_switch.json", {})
         limiter = _read_json_safe(data_dir / "bandwidth_limiter.json", {})
         lan_proxy = _read_json_safe(data_dir / "lan_proxy.json", {})
@@ -92,8 +89,6 @@ class BackupRestoreModule(BaseModule):
                 "subscriptions": subscriptions if isinstance(subscriptions, list) else [],
                 "split_tunnel": split_tunnel if isinstance(split_tunnel, dict) else {},
                 "settings": settings if isinstance(settings, dict) else {},
-                "wifi_rules": wifi_rules if isinstance(wifi_rules, dict) else {},
-                "hotkeys": hotkeys if isinstance(hotkeys, dict) else {},
                 "kill_switch": kill_switch if isinstance(kill_switch, dict) else {},
                 "limiter": limiter if isinstance(limiter, dict) else {},
                 "lan_proxy": lan_proxy if isinstance(lan_proxy, dict) else {},
@@ -148,14 +143,43 @@ class BackupRestoreModule(BaseModule):
 
         # Settings
         if isinstance(data.get("settings"), dict) and data["settings"]:
-            self.ctx.settings_store.update(data["settings"])
+            settings_patch = copy.deepcopy(data["settings"])
+            for key, default_val in DEFAULT_SETTINGS.items():
+                if isinstance(default_val, dict) and key in settings_patch and not isinstance(settings_patch[key], dict):
+                    settings_patch.pop(key)
+            for section_key, defaults_dict in (
+                ("engine", DEFAULT_ENGINE_SETTINGS),
+                ("ui", DEFAULT_UI_SETTINGS),
+            ):
+                subdict = settings_patch.get(section_key)
+                if isinstance(subdict, dict):
+                    for subkey, default_subval in defaults_dict.items():
+                        if subkey in subdict:
+                            val = subdict[subkey]
+                            if isinstance(default_subval, bool):
+                                if not isinstance(val, bool):
+                                    subdict.pop(subkey)
+                            elif isinstance(default_subval, int):
+                                if not (isinstance(val, int) and not isinstance(val, bool)):
+                                    subdict.pop(subkey)
+                            elif isinstance(default_subval, str):
+                                if not isinstance(val, str):
+                                    subdict.pop(subkey)
+                            elif isinstance(default_subval, list):
+                                if not isinstance(val, list):
+                                    subdict.pop(subkey)
+                            elif isinstance(default_subval, dict):
+                                if not isinstance(val, dict):
+                                    subdict.pop(subkey)
+            if isinstance(settings_patch.get("engine"), dict):
+                settings_patch["engine"]["tun_auto_route"] = True
+            settings_patch["settings_migration_v1310"] = True
+            self.ctx.settings_store.update(settings_patch)
             restored.append("settings")
 
         # Module-specific stores (unknown keys in data are ignored gracefully)
         store_map = [
             ("split_tunnel", "split_tunnel.json", "split_tunnel"),
-            ("wifi_rules", "wifi_rules.json", "wifi_monitor"),
-            ("hotkeys", "hotkeys.json", "hotkeys"),
             ("kill_switch", "kill_switch.json", "kill_switch"),
             ("limiter", "bandwidth_limiter.json", "bandwidth_limiter"),
             ("lan_proxy", "lan_proxy.json", "lan_proxy"),

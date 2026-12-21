@@ -1083,16 +1083,51 @@ details.ai-tool-chip > summary .ai-tool-sum {
 
 /* Exit health strip */
 .warp-health-strip {
+  position: relative;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
   padding: 8px 11px;
+  padding-inline-end: 36px;
   margin-top: 10px;
   border-radius: var(--radius-sm);
   background: rgba(11, 13, 18, 0.55);
   border: 1px solid var(--border-strong);
   font-size: 11.5px;
+}
+.warp-health-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+.warp-health-close {
+  position: absolute;
+  top: 6px;
+  inset-inline-end: 6px;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.warp-health-close:hover,
+.warp-health-close:focus-visible {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: var(--text);
+  outline: none;
 }
 .warp-health-strip.is-clean {
   border-color: rgba(34, 197, 94, 0.38);

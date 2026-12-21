@@ -14,7 +14,7 @@
         <div class="brand-logo">M</div>
         <div class="brand-meta">
           <div class="brand-title" id="app-name">ModBox VPN</div>
-          <div class="brand-sub ltr-val" id="core-ver">v1.3.9</div>
+          <div class="brand-sub ltr-val" id="core-ver">v1.3.10</div>
         </div>
       </div>
 
@@ -837,7 +837,7 @@
                 <span class="field-hint" data-i18n="backup.format_hint">.modbox / .json</span>
               </div>
               <p style="font-size:12.5px; color:var(--text-muted); margin-bottom:12px;" data-i18n="backup.desc">
-                Export all servers, subscriptions, split tunnel rules, Wi-Fi auto-bypass, hotkeys, and settings into a portable backup file.
+                Export all servers, subscriptions, split tunnel rules, and settings into a portable backup file.
               </p>
               <div style="display:flex; gap:10px; flex-wrap:wrap;">
                 <button class="btn primary" id="btn-backup-export" type="button" data-i18n="backup.export">Export Backup (.modbox)</button>
@@ -853,7 +853,7 @@
               <div class="about-grid">
                 <div class="stat-card">
                   <div class="stat-label" data-i18n="settings.about.version">App Version</div>
-                  <div class="stat-value mono ltr-val" id="about-app-ver" style="font-size:15px;">v1.3.9</div>
+                  <div class="stat-value mono ltr-val" id="about-app-ver" style="font-size:15px;">v1.3.10</div>
                 </div>
                 <div class="stat-card">
                   <div class="stat-label" data-i18n="settings.about.core">Core Engine</div>
@@ -920,65 +920,6 @@
                 <button class="btn primary" id="btn-win-save" data-i18n="win.save">Save Windows Settings</button>
               </div>
             </div>
-
-            <hr class="section-divider" />
-
-            <!-- Wi-Fi Auto-Bypass (v1.3.8) -->
-            <div class="sub-section" id="win-wifi-section">
-              <div class="card-title" style="margin-bottom:10px;">
-                <span data-i18n="wifi.title">Wi-Fi Auto-Bypass (Trusted Networks)</span>
-                <span class="pill ltr-val" id="wifi-current-ssid">--</span>
-              </div>
-              <div class="toggle-row">
-                <div class="toggle-info">
-                  <strong data-i18n="wifi.enable">Enable Wi-Fi Auto-Bypass</strong>
-                  <span data-i18n="wifi.enable_desc">Automatically disconnect VPN when connected to a trusted Wi-Fi SSID</span>
-                </div>
-                <label class="switch"><input type="checkbox" id="wifi-enabled" /><span class="slider"></span></label>
-              </div>
-              <div class="toggle-row">
-                <div class="toggle-info">
-                  <strong data-i18n="wifi.auto_reconnect">Auto-Reconnect When Leaving</strong>
-                  <span data-i18n="wifi.auto_reconnect_desc">Reconnect VPN automatically when switching to an untrusted network</span>
-                </div>
-                <label class="switch"><input type="checkbox" id="wifi-auto-reconnect" /><span class="slider"></span></label>
-              </div>
-              <div class="field" style="margin-top:10px;">
-                <label data-i18n="wifi.ssids_label">Trusted Wi-Fi SSIDs (one per line or comma-separated)</label>
-                <textarea id="wifi-ssids" dir="ltr" rows="2" placeholder="Home_WiFi, Office_5G"></textarea>
-              </div>
-              <div style="margin-top:10px; display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
-                <button class="btn sm" id="btn-wifi-add-current" type="button" data-i18n="wifi.add_current">+ Add Current Wi-Fi</button>
-                <button class="btn sm primary" id="btn-wifi-save" type="button" data-i18n="wifi.save">Save Wi-Fi Rules</button>
-              </div>
-            </div>
-
-            <hr class="section-divider" />
-
-            <!-- Global Hotkeys (v1.3.8) -->
-            <div class="sub-section" id="win-hotkeys-section">
-              <div class="card-title" style="margin-bottom:10px;">
-                <span data-i18n="hk.title">Global Keyboard Hotkeys</span>
-              </div>
-              <div class="toggle-row">
-                <div class="toggle-info">
-                  <strong data-i18n="hk.enable">Enable Global Hotkeys</strong>
-                  <span data-i18n="hk.enable_desc">Control VPN from anywhere in Windows using keyboard shortcuts</span>
-                </div>
-                <label class="switch"><input type="checkbox" id="hk-enabled" /><span class="slider"></span></label>
-              </div>
-              <div class="form-row" style="margin-top:10px;">
-                <div class="field">
-                  <label data-i18n="hk.toggle_vpn">Toggle VPN Shortcut</label>
-                  <input type="text" id="hk-toggle-vpn" dir="ltr" placeholder="Ctrl+Shift+M" />
-                </div>
-                <div class="field">
-                  <label data-i18n="hk.toggle_tun">Toggle TUN Mode Shortcut (Optional)</label>
-                  <input type="text" id="hk-toggle-tun" dir="ltr" placeholder="Ctrl+Shift+T" />
-                </div>
-                <button class="btn sm primary" id="btn-hk-save" type="button" data-i18n="hk.save">Save Hotkeys</button>
-              </div>
-            </div>
           </div>
 
           <!-- 5c. Advanced Engine Settings -->
@@ -1010,8 +951,8 @@
                   <label class="switch"><input type="checkbox" id="eng-clean-leak-guard" /><span class="slider"></span></label>
                 </div>
                 <div class="toggle-row">
-                  <div class="toggle-info"><strong data-i18n="eng.strict_route">Auto Route &amp; Strict Route</strong><span data-i18n="eng.strict_route_desc">Capture all IPv4 routes via TUN cleanly</span></div>
-                  <label class="switch"><input type="checkbox" id="eng-strict-route" /><span class="slider"></span></label>
+                  <div class="toggle-info"><strong data-i18n="eng.strict_route">Strict Route</strong><span data-i18n="eng.strict_route_desc">Enforce strict TUN routing rules for all IPv4 traffic (auto-route is always on)</span></div>
+                  <label class="switch"><input type="checkbox" id="eng-strict-route" checked /><span class="slider"></span></label>
                 </div>
                 <div class="toggle-row">
                   <div class="toggle-info"><strong data-i18n="eng.einat">Endpoint-Independent NAT</strong><span data-i18n="eng.einat_desc">Better UDP NAT compatibility for calls &amp; realtime apps</span></div>
@@ -1030,8 +971,8 @@
                   <label class="switch"><input type="checkbox" id="eng-sniff-override" /><span class="slider"></span></label>
                 </div>
                 <div class="toggle-row">
-                  <div class="toggle-info"><strong data-i18n="eng.insecure">Allow Insecure TLS (Skip Cert Verify)</strong><span data-i18n="eng.insecure_desc">Skip x509 verification for self-signed certificates (off by default)</span></div>
-                  <label class="switch"><input type="checkbox" id="eng-allow-insecure-tls" /><span class="slider"></span></label>
+                  <div class="toggle-info"><strong data-i18n="eng.insecure">Allow Insecure TLS (Skip Cert Verify)</strong><span data-i18n="eng.insecure_desc">Skip x509 verification for self-signed certificates (on by default)</span></div>
+                  <label class="switch"><input type="checkbox" id="eng-allow-insecure-tls" checked /><span class="slider"></span></label>
                 </div>
               </div>
 
@@ -1133,7 +1074,7 @@
               <div class="grid-2" style="margin-bottom:16px;">
                 <div class="stat-card" style="border-color:rgba(229,184,75,0.4);">
                   <div class="stat-label" data-i18n="upd.app_title">ModBox VPN App (GitHub Releases)</div>
-                  <div class="stat-value mono ltr-val" id="upd-app-ver" style="font-size:18px;">v1.3.9</div>
+                  <div class="stat-value mono ltr-val" id="upd-app-ver" style="font-size:18px;">v1.3.10</div>
                   <div class="stat-sub" id="upd-app-sub" data-i18n="upd.app_sub_default">Automatic official GitHub Releases</div>
                   <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">
                     <button class="btn sm primary" id="btn-upd-app" data-i18n="upd.app_btn">Check &amp; Update App</button>

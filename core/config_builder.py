@@ -524,7 +524,7 @@ def _apply_tls_engine_policies(tls_obj: dict[str, Any], server_host: str, engine
         return
     is_reality = bool((tls_obj.get("reality") or {}).get("enabled"))
     if not is_reality:
-        if engine.get("allow_insecure_tls", False):
+        if engine.get("allow_insecure_tls", True):
             tls_obj["insecure"] = True
         elif "insecure" not in tls_obj:
             sni_val = str(tls_obj.get("server_name") or "").lower().strip(".")
@@ -1512,8 +1512,8 @@ def build_singbox_config(
             "interface_name": engine.get("tun_interface_name") or "ModBoxVPN",
             "address": tun_addresses,
             "mtu": int(engine.get("tun_mtu", 1400)),
-            "auto_route": bool(engine.get("tun_auto_route", True)),
-            "strict_route": bool(engine.get("tun_strict_route", False)),
+            "auto_route": True,
+            "strict_route": bool(engine.get("tun_strict_route", True)),
             "endpoint_independent_nat": bool(engine.get("tun_endpoint_independent_nat", True)),
             "stack": engine.get("tun_stack") or "mixed",
         }

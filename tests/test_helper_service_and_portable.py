@@ -161,13 +161,11 @@ def test_helper_command_allowlist_and_sid_exe_checks(tmp_path: Path, monkeypatch
 
 def test_packaging_and_module_registry_contracts() -> None:
     manifest = json.loads((ROOT / "features.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.3.9"
+    assert manifest["version"] == "1.3.10"
     mods = {m["id"]: m for m in manifest["modules"]}
     expected_c_mods = {
         "ip_quality": ("modules.ip_quality", "IpQualityModule"),
-        "wifi_monitor": ("modules.wifi_monitor", "WifiMonitorModule"),
         "presets_client": ("modules.presets_client", "PresetsClientModule"),
-        "hotkeys": ("modules.hotkeys", "HotkeysModule"),
         "backup_restore": ("modules.backup_restore", "BackupRestoreModule"),
     }
     for mod_id, (mpath, cname) in expected_c_mods.items():
@@ -176,17 +174,25 @@ def test_packaging_and_module_registry_contracts() -> None:
         assert mods[mod_id]["class_name"] == cname
         assert mods[mod_id]["tab_id"] is None
 
+    # Removed v1.3.10 modules must not exist on disk or in manifests/packaging
+    assert not (ROOT / "modules" / "wifi_monitor.py").exists()
+    assert not (ROOT / "modules" / "hotkeys.py").exists()
+    assert "wifi_monitor" not in mods
+    assert "hotkeys" not in mods
+
     spec_txt = (ROOT / "installer" / "modbox.spec").read_text(encoding="utf-8")
     assert "uac_admin=False" in spec_txt
     assert '"core.helper_service"' in spec_txt
+    assert '"modules.wifi_monitor"' not in spec_txt
+    assert '"modules.hotkeys"' not in spec_txt
     for mpath, _ in expected_c_mods.values():
         assert f'"{mpath}"' in spec_txt
 
     iss_txt = (ROOT / "installer" / "modbox_setup.iss").read_text(encoding="utf-8")
-    assert '#define MyAppVersion "1.3.9"' in iss_txt
+    assert '#define MyAppVersion "1.3.10"' in iss_txt
     assert "ModBoxVPNHelper" in iss_txt
     assert "sing-box.sha256" in iss_txt
 
     ver_txt = (ROOT / "installer" / "version_info.txt").read_text(encoding="utf-8")
-    assert "1.3.9.0" in ver_txt
-    assert "u'1.3.9'" in ver_txt
+    assert "1.3.10.0" in ver_txt
+    assert "u'1.3.10'" in ver_txt

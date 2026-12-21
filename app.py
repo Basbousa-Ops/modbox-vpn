@@ -489,6 +489,11 @@ class ApiBridge:
 
     def save_engine_settings(self, engine_patch: dict[str, Any]) -> dict[str, Any]:
         clean = dict(engine_patch or {})
+        clean["tun_auto_route"] = True
+        if "tun_strict_route" in clean:
+            clean["tun_strict_route"] = bool(clean["tun_strict_route"])
+        if "allow_insecure_tls" in clean:
+            clean["allow_insecure_tls"] = bool(clean["allow_insecure_tls"])
         for int_key in ("tun_mtu", "dns_cache_capacity", "mixed_port", "clash_api_port"):
             if int_key in clean:
                 clean[int_key] = int(clean[int_key])
@@ -515,7 +520,9 @@ class ApiBridge:
         }
 
     def reset_engine_defaults(self) -> dict[str, Any]:
-        updated = self._ctx.settings_store.update({"engine": dict(DEFAULT_ENGINE_SETTINGS)})
+        updated = self._ctx.settings_store.update(
+            {"engine": dict(DEFAULT_ENGINE_SETTINGS), "settings_migration_v1310": True}
+        )
         self._runner.invalidate_core_version_cache()
         self._ctx.emit_log("SYSTEM", "Engine settings reset to House VPN fast defaults.")
         return {"ok": True, "settings": updated, "reconnect_required": self._runner.is_running}
@@ -673,9 +680,9 @@ def main() -> None:
             pass
 
     ctx.add_log_listener(_file_log_sink)
-    app_version = "1.3.9"
+    app_version = "1.3.10"
     try:
-        app_version = str(ctx.manifest.get("version") or "1.3.9")
+        app_version = str(ctx.manifest.get("version") or "1.3.10")
     except Exception:
         pass
     crash_reporter = init_crash_reporter(

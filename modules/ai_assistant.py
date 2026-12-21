@@ -1400,6 +1400,11 @@ class AiAssistantModule(BaseModule):
                     res = api.save_engine_settings(clean_patch)
                 else:
                     clean = dict(clean_patch)
+                    clean["tun_auto_route"] = True
+                    if "tun_strict_route" in clean:
+                        clean["tun_strict_route"] = bool(clean["tun_strict_route"])
+                    if "allow_insecure_tls" in clean:
+                        clean["allow_insecure_tls"] = bool(clean["allow_insecure_tls"])
                     for ik in ("tun_mtu", "dns_cache_capacity", "mixed_port", "clash_api_port"):
                         if ik in clean:
                             clean[ik] = int(clean[ik])
@@ -1413,7 +1418,9 @@ class AiAssistantModule(BaseModule):
                     return res, bool(res.get("ok"))
                 from core.registry import DEFAULT_ENGINE_SETTINGS
 
-                updated = self.ctx.settings_store.update({"engine": dict(DEFAULT_ENGINE_SETTINGS)})
+                updated = self.ctx.settings_store.update(
+                    {"engine": dict(DEFAULT_ENGINE_SETTINGS), "settings_migration_v1310": True}
+                )
                 return {"ok": True, "settings": updated}, True
 
             if name == "update_ui_settings":

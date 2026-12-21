@@ -3,7 +3,7 @@
 "use strict";
 
 const MAX_LOG_LINES = 600;
-const APP_VERSION = "1.3.7";
+const APP_VERSION = "1.3.10";
 
 const t = (key, fallback) => (window.I18N ? window.I18N.t(key, fallback) : (fallback || key));
 
@@ -42,6 +42,7 @@ const state = {
   manualMode: "form",
   editingOutboundMeta: null,
   warpHealth: null,
+  warpHealthSeq: 0,
   polling: false,
   pollTimer: null,
   dismissedUpdateVersion: null,
@@ -475,16 +476,21 @@ function renderDashWarpHealth(health) {
     el.innerHTML = "";
     return;
   }
+  const closeLabel = esc(t("common.close", "Close"));
+  const closeBtn = `<button type="button" class="warp-health-close" id="btn-dash-health-close" aria-label="${closeLabel}" title="${closeLabel}">&#10005;</button>`;
   if (health.loading) {
     el.className = "warp-health-strip";
-    el.innerHTML = `<span class="btn-spinner"></span><span>${esc(health.message || t("health.checking"))}</span>`;
+    el.innerHTML =
+      `<div class="warp-health-pills"><span class="btn-spinner"></span><span>${esc(health.message || t("health.checking"))}</span></div>` +
+      closeBtn;
     return;
   }
   if (health.ok === false) {
     el.className = "warp-health-strip is-dirty";
     el.innerHTML =
-      `<span class="pill danger">${esc(t("health.failed"))}</span>` +
-      `<span>${esc(health.error || health.summary || t("health.probe_err"))}</span>`;
+      `<div class="warp-health-pills"><span class="pill danger">${esc(t("health.failed"))}</span>` +
+      `<span>${esc(health.error || health.summary || t("health.probe_err"))}</span></div>` +
+      closeBtn;
     return;
   }
 
@@ -562,17 +568,38 @@ function renderDashWarpHealth(health) {
   }
   pills.push(`<span class="pill ${gemCls}">${esc(t("health.gemini"))}: ${esc(gemTxt)}</span>`);
 
-  const gpt = String(health.chatgpt_status || "").trim().toLowerCase();
+  const ipq = health.ip_quality;
+  const rawGpt = String(health.chatgpt_status || "").trim().toLowerCase();
+  const fallbackGpt = String(ipq?.checks?.chatgpt || "").trim().toLowerCase();
   let gptCls = "";
-  let gptTxt = gpt || "-";
-  if (gpt === "clean") {
+  let gptTxt = "-";
+  if (rawGpt === "clean") {
     gptCls = "ok";
     gptTxt = `${t("health.gemini_clean")} \u2713`;
-  } else if (gpt === "challenge") {
+  } else if (rawGpt === "challenge") {
     gptCls = "accent";
     gptTxt = `${t("health.challenge")} \u26A0`;
-  } else if (gpt === "blocked" || gpt === "error") {
+  } else if (rawGpt === "blocked") {
     gptCls = "danger";
+    gptTxt = `${t("health.gemini_blocked")} \u26A0`;
+  } else if (fallbackGpt) {
+    if (fallbackGpt === "accessible") {
+      gptCls = "ok";
+      gptTxt = `${t("health.gemini_clean")} \u2713`;
+    } else if (fallbackGpt === "blocked") {
+      gptCls = "danger";
+      gptTxt = `${t("health.gemini_blocked")} \u26A0`;
+    } else if (fallbackGpt === "error") {
+      gptCls = "danger";
+      gptTxt = "Error";
+    } else {
+      gptTxt = fallbackGpt;
+    }
+  } else if (rawGpt === "error") {
+    gptCls = "danger";
+    gptTxt = "Error";
+  } else if (rawGpt) {
+    gptTxt = rawGpt;
   }
   pills.push(`<span class="pill ${gptCls}">${esc(t("health.chatgpt"))}: ${esc(gptTxt)}</span>`);
 
@@ -582,7 +609,6 @@ function renderDashWarpHealth(health) {
   }
 
   // Unified IP Quality & Service Accessibility (merged from ip_quality_check)
-  const ipq = health.ip_quality;
   if (ipq && ipq.ok !== false) {
     const lvl = String(ipq.risk_level || "medium").toLowerCase();
     const riskCls = lvl === "low" ? "ok" : lvl === "high" ? "danger" : "accent";
@@ -594,9 +620,6 @@ function renderDashWarpHealth(health) {
     if (c.google_captcha) {
       pills.push(`<span class="pill ${chipCls(c.google_captcha)}">Google Captcha: ${esc(String(c.google_captcha).toUpperCase())}</span>`);
     }
-    if (c.chatgpt) {
-      pills.push(`<span class="pill ${chipCls(c.chatgpt)}">ChatGPT: ${esc(String(c.chatgpt).toUpperCase())}</span>`);
-    }
     if (c.netflix) {
       pills.push(`<span class="pill ${chipCls(c.netflix)}">Netflix: ${esc(String(c.netflix).toUpperCase())}</span>`);
     }
@@ -605,7 +628,7 @@ function renderDashWarpHealth(health) {
     }
   }
 
-  el.innerHTML = pills.join("");
+  el.innerHTML = `<div class="warp-health-pills">${pills.join("")}</div>${closeBtn}`;
 }
 
 function updateSidebarStatusDot(connected, connecting, hasError) {
@@ -2523,11 +2546,11 @@ async function refreshSettings() {
   document.getElementById("eng-block-ipv6").checked = e.block_ipv6 !== false;
   const leakGuardEl = document.getElementById("eng-clean-leak-guard");
   if (leakGuardEl) leakGuardEl.checked = e.clean_leak_guard !== false;
-  document.getElementById("eng-strict-route").checked = !!e.tun_strict_route;
+  document.getElementById("eng-strict-route").checked = e.tun_strict_route !== false;
   document.getElementById("eng-einat").checked = !!e.tun_endpoint_independent_nat;
   document.getElementById("eng-bypass-lan").checked = e.bypass_lan !== false;
   const insecEl = document.getElementById("eng-allow-insecure-tls");
-  if (insecEl) insecEl.checked = !!e.allow_insecure_tls;
+  if (insecEl) insecEl.checked = e.allow_insecure_tls !== false;
   const sniffEl = document.getElementById("eng-protocol-sniffer");
   if (sniffEl) sniffEl.checked = e.protocol_sniffer !== false;
   const sniffOvEl = document.getElementById("eng-sniff-override");
@@ -2844,10 +2867,19 @@ function bindEvents() {
     })
   );
 
+  document.getElementById("dash-warp-health")?.addEventListener("click", (ev) => {
+    if (ev.target.closest("#btn-dash-health-close")) {
+      state.warpHealthSeq++;
+      state.warpHealth = null;
+      renderDashWarpHealth(null);
+    }
+  });
+
   document.getElementById("btn-dash-check-chain")?.addEventListener("click", (ev) =>
     withBusy(ev.currentTarget, async () => {
       const btn = ev.currentTarget;
       const origText = btn.textContent;
+      const seq = ++state.warpHealthSeq;
       btn.innerHTML = `<span class="btn-spinner"></span> ${esc(t("home.btn.checking"))}`;
       state.warpHealth = { loading: true, message: t("health.checking") };
       renderDashWarpHealth(state.warpHealth);
@@ -2857,6 +2889,7 @@ function bindEvents() {
           tasks.push(callMod("ip_quality_check", []));
         }
         const settled = await Promise.allSettled(tasks);
+        if (seq !== state.warpHealthSeq) return;
         const res = settled[0].status === "fulfilled" ? settled[0].value : null;
         const ipq = settled.length > 1 && settled[1].status === "fulfilled" ? settled[1].value : null;
         if (!res || !res.ok) {
@@ -3306,8 +3339,8 @@ function bindEvents() {
       block_quic_udp443: document.getElementById("eng-block-quic").checked,
       block_ipv6: document.getElementById("eng-block-ipv6").checked,
       clean_leak_guard: !!document.getElementById("eng-clean-leak-guard")?.checked,
-      tun_strict_route: document.getElementById("eng-strict-route").checked,
-      tun_auto_route: document.getElementById("eng-strict-route").checked,
+      tun_strict_route: !!document.getElementById("eng-strict-route")?.checked,
+      tun_auto_route: true,
       tun_endpoint_independent_nat: document.getElementById("eng-einat").checked,
       bypass_lan: document.getElementById("eng-bypass-lan").checked,
       allow_insecure_tls: !!document.getElementById("eng-allow-insecure-tls")?.checked,
@@ -3722,6 +3755,9 @@ function initStandaloneFallback() {
   state.settings = {
     engine: {
       tun_enabled: true,
+      tun_auto_route: true,
+      tun_strict_route: true,
+      allow_insecure_tls: true,
       tun_stack: "mixed",
       tun_mtu: 1400,
       block_quic_udp443: true,
@@ -3768,7 +3804,7 @@ if (document.readyState === "loading") {
 }
 
 /* ==========================================================================
-   v1.3.8 Features: IP Quality, Presets, Wi-Fi Auto-Bypass, Hotkeys, Backup
+   v1.3.8+ Features: IP Quality, Presets, Backup
    ========================================================================== */
 
 let _v138Bound = false;
@@ -3778,7 +3814,6 @@ async function initV138Features() {
   syncQuickControlsFromState();
   await Promise.allSettled([
     loadPresetsView(false),
-    loadWifiAndHotkeysSettings(),
   ]);
 }
 
@@ -3791,49 +3826,6 @@ function bindV138Events() {
   _v138Bound = true;
 
   document.getElementById("btn-presets-refresh")?.addEventListener("click", () => loadPresetsView(true));
-
-  document.getElementById("btn-wifi-add-current")?.addEventListener("click", async () => {
-    if (!isModuleLoaded("wifi_monitor")) return;
-    const res = await callMod("wifi_add_current_ssid");
-    if (res && res.ok !== false) {
-      renderWifiSettings(res);
-      toast(`Added current Wi-Fi (${res.current_ssid || ""}) to trusted list.`);
-    } else {
-      toast((res && res.error) || "No active Wi-Fi network detected.", true);
-    }
-  });
-
-  document.getElementById("btn-wifi-save")?.addEventListener("click", async () => {
-    if (!isModuleLoaded("wifi_monitor")) return;
-    const payload = {
-      enabled: !!document.getElementById("wifi-enabled")?.checked,
-      auto_reconnect: !!document.getElementById("wifi-auto-reconnect")?.checked,
-      bypass_ssids: document.getElementById("wifi-ssids")?.value || "",
-    };
-    const res = await callMod("wifi_save_config", [payload]);
-    if (res && res.ok !== false) {
-      renderWifiSettings(res);
-      toast("Wi-Fi Auto-Bypass rules saved.");
-    } else {
-      toast((res && res.error) || "Failed to save Wi-Fi rules.", true);
-    }
-  });
-
-  document.getElementById("btn-hk-save")?.addEventListener("click", async () => {
-    if (!isModuleLoaded("hotkeys")) return;
-    const payload = {
-      enabled: !!document.getElementById("hk-enabled")?.checked,
-      toggle_vpn: (document.getElementById("hk-toggle-vpn")?.value || "").trim(),
-      toggle_tun: (document.getElementById("hk-toggle-tun")?.value || "").trim(),
-    };
-    const res = await callMod("hotkeys_save_config", [payload]);
-    if (res && res.ok !== false) {
-      renderHotkeysSettings(res);
-      toast("Global hotkeys saved.");
-    } else {
-      toast((res && res.error) || "Invalid hotkey combination.", true);
-    }
-  });
 
   document.getElementById("btn-backup-export")?.addEventListener("click", () => doBackupExport());
   document.getElementById("btn-backup-import")?.addEventListener("click", () => doBackupImport());
@@ -3881,44 +3873,6 @@ async function loadPresetsView(forceRefresh) {
       }
     });
   });
-}
-
-async function loadWifiAndHotkeysSettings() {
-  if (isModuleLoaded("wifi_monitor")) {
-    const w = await callMod("wifi_get_config");
-    if (w && w.ok !== false) renderWifiSettings(w);
-  }
-  if (isModuleLoaded("hotkeys")) {
-    const h = await callMod("hotkeys_get_config");
-    if (h && h.ok !== false) renderHotkeysSettings(h);
-  }
-}
-
-function renderWifiSettings(w) {
-  const enEl = document.getElementById("wifi-enabled");
-  if (enEl) enEl.checked = !!w.enabled;
-  const qcEl = document.getElementById("qc-wifi-toggle");
-  if (qcEl) qcEl.checked = !!w.enabled;
-  const recEl = document.getElementById("wifi-auto-reconnect");
-  if (recEl) recEl.checked = w.auto_reconnect !== false;
-  const listEl = document.getElementById("wifi-ssids");
-  if (listEl) listEl.value = (w.bypass_ssids || []).join("\n");
-  const curText = w.current_ssid ? `Wi-Fi: ${w.current_ssid}` : "No Wi-Fi detected";
-  const badge = document.getElementById("wifi-current-ssid");
-  if (badge) badge.textContent = curText;
-  const dashBadge = document.getElementById("dash-wifi-ssid");
-  if (dashBadge) dashBadge.textContent = curText;
-}
-
-function renderHotkeysSettings(h) {
-  const enEl = document.getElementById("hk-enabled");
-  if (enEl) enEl.checked = h.enabled !== false;
-  const vpnEl = document.getElementById("hk-toggle-vpn");
-  if (vpnEl) vpnEl.value = h.toggle_vpn || "";
-  const tunEl = document.getElementById("hk-toggle-tun");
-  if (tunEl) tunEl.value = h.toggle_tun || "";
-  const dashBadge = document.getElementById("dash-hk-badge");
-  if (dashBadge) dashBadge.textContent = (h.enabled !== false && h.toggle_vpn) ? h.toggle_vpn : "Hotkeys off";
 }
 
 async function doBackupExport() {

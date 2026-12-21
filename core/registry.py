@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import importlib
 import json
 import shutil
@@ -24,7 +25,7 @@ DEFAULT_ENGINE_SETTINGS: dict[str, Any] = {
     "tun_stack": "mixed",
     "tun_mtu": 1400,
     "tun_auto_route": True,
-    "tun_strict_route": False,
+    "tun_strict_route": True,
     "tun_endpoint_independent_nat": True,
     "block_quic_udp443": True,
     "block_ipv6": True,
@@ -36,7 +37,7 @@ DEFAULT_ENGINE_SETTINGS: dict[str, Any] = {
     "clash_api_port": 19090,
     "log_level": "info",
     "bypass_lan": True,
-    "allow_insecure_tls": False,
+    "allow_insecure_tls": True,
     "utls_fingerprint_override": "",  # Empty = keep profile fingerprint (e.g. edge, firefox, safari, ios, chrome)
     "warp_prefer_ipv6": True,
     "gaming_udp_fastpath": "off",
@@ -55,7 +56,27 @@ DEFAULT_UI_SETTINGS: dict[str, Any] = {
 DEFAULT_SETTINGS: dict[str, Any] = {
     "engine": DEFAULT_ENGINE_SETTINGS,
     "ui": DEFAULT_UI_SETTINGS,
+    "settings_migration_v1310": False,
 }
+
+
+REMOVED_BUILTIN_MODULES = frozenset({"wifi_monitor", "hotkeys"})
+
+
+def migrate_settings_v1310(settings_store: JsonStore) -> None:
+    """Apply one-time v1.3.10 defaults without overwriting subsequent user changes."""
+    data = settings_store.load()
+    if not isinstance(data, dict):
+        data = copy.deepcopy(DEFAULT_SETTINGS)
+    if data.get("settings_migration_v1310"):
+        return
+    if not isinstance(data.get("engine"), dict):
+        data["engine"] = copy.deepcopy(DEFAULT_ENGINE_SETTINGS)
+    data["engine"]["tun_auto_route"] = True
+    data["engine"]["tun_strict_route"] = True
+    data["engine"]["allow_insecure_tls"] = True
+    data["settings_migration_v1310"] = True
+    settings_store.save(data)
 
 
 class AppContext:
@@ -97,6 +118,7 @@ class AppContext:
                     except OSError:
                         pass
         self.settings_store = JsonStore(self.data_dir / "settings.json", DEFAULT_SETTINGS)
+        migrate_settings_v1310(self.settings_store)
         self.runner: "SingboxRunner | None" = runner
         self.registry: "ModuleRegistry | None" = None
         self.window: Any = None
@@ -123,8 +145,16 @@ class AppContext:
             cur_mods = current.setdefault("modules", [])
             if not isinstance(cur_mods, list):
                 return
-            existing_ids = {m.get("id") for m in cur_mods if isinstance(m, dict)}
             changed = False
+            pruned_mods = [
+                m for m in cur_mods
+                if not (isinstance(m, dict) and m.get("id") in REMOVED_BUILTIN_MODULES)
+            ]
+            if len(pruned_mods) != len(cur_mods):
+                cur_mods = pruned_mods
+                current["modules"] = cur_mods
+                changed = True
+            existing_ids = {m.get("id") for m in cur_mods if isinstance(m, dict)}
             for mod in bundled.get("modules", []):
                 if isinstance(mod, dict) and mod.get("id") and mod["id"] not in existing_ids:
                     cur_mods.append(mod)

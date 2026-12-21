@@ -40,7 +40,7 @@ class PresetsClientModule(BaseModule):
         threading.Thread(target=self.refresh_presets, name="ModBoxPresetsSync", daemon=True).start()
 
     def refresh_presets(self, url: str = PRESETS_URL, timeout: float = FETCH_TIMEOUT) -> dict[str, Any]:
-        headers = {"User-Agent": "ModBoxVPN/1.3.9", "Accept": "application/json"}
+        headers = {"User-Agent": "ModBoxVPN/1.3.10", "Accept": "application/json"}
         with self._lock:
             if self._etag:
                 headers["If-None-Match"] = self._etag

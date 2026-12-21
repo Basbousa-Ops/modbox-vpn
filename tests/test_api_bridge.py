@@ -26,7 +26,7 @@ def test_full_api_bridge_workflow(tmp_path):
         boot = api.bootstrap()
         assert boot["app_name"] == "ModBox VPN"
         assert "sing-box" in boot["core_version"].lower()
-        assert len(boot["modules"]) == 15
+        assert len(boot["modules"]) == 13
         assert all(m["loaded"] for m in boot["modules"])
 
         # Import a VLESS REALITY link via JS API
@@ -613,14 +613,130 @@ def test_windows_mdns_route_pinning_and_cleanup(tmp_path, monkeypatch):
 
 
 def test_defaults_ui_cleanup_and_safe_out_of_box_config():
-    """Verify Kill Switch & Allow Insecure & strict_route default OFF out of the box."""
+    """Verify Kill Switch defaults OFF while Allow Insecure, strict_route, and auto_route default ON."""
     import modules.kill_switch as ks
     from core.registry import DEFAULT_ENGINE_SETTINGS, DEFAULT_UI_SETTINGS
 
-    assert DEFAULT_ENGINE_SETTINGS["allow_insecure_tls"] is False
-    assert DEFAULT_ENGINE_SETTINGS["tun_strict_route"] is False
+    assert DEFAULT_ENGINE_SETTINGS["allow_insecure_tls"] is True
+    assert DEFAULT_ENGINE_SETTINGS["tun_strict_route"] is True
+    assert DEFAULT_ENGINE_SETTINGS["tun_auto_route"] is True
     assert DEFAULT_UI_SETTINGS["language"] == "auto"
     assert ks.DEFAULT_KS_DATA["enabled"] is False
+
+
+def test_engine_settings_auto_route_enforcement_reset_and_v1310_migration(tmp_path):
+    """Verify save_engine_settings, reset_engine_defaults, and one-time migrate_settings_v1310."""
+    import json
+    from core.registry import DEFAULT_SETTINGS, migrate_settings_v1310
+    from core.storage import JsonStore
+
+    root = Path(__file__).resolve().parent.parent
+    shutil.copy(root / "features.json", tmp_path / "features.json")
+
+    ctx = AppContext(tmp_path)
+    runner = SingboxRunner(ctx)
+    ctx.runner = runner
+    reg = ModuleRegistry(ctx)
+    reg.load_enabled_modules()
+    api = ApiBridge(ctx, runner, reg, lambda: None)
+
+    try:
+        # 1. save_engine_settings forces tun_auto_route=True while honoring strict_route=False & allow_insecure_tls=False
+        saved = api.save_engine_settings(
+            {"tun_auto_route": False, "tun_strict_route": False, "allow_insecure_tls": False}
+        )
+        assert saved["ok"] is True
+        eng = saved["settings"]["engine"]
+        assert eng["tun_auto_route"] is True
+        assert eng["tun_strict_route"] is False
+        assert eng["allow_insecure_tls"] is False
+
+        # 2. reset_engine_defaults restores all three to True and keeps settings_migration_v1310=True
+        reset = api.reset_engine_defaults()
+        assert reset["ok"] is True
+        assert reset["settings"]["engine"]["tun_auto_route"] is True
+        assert reset["settings"]["engine"]["tun_strict_route"] is True
+        assert reset["settings"]["engine"]["allow_insecure_tls"] is True
+        assert reset["settings"]["settings_migration_v1310"] is True
+    finally:
+        reg.shutdown_all()
+
+    # 3. migrate_settings_v1310 upgrades legacy v1.3.9 settings once, handles corrupted non-dict engine,
+    #    and never overwrites subsequent user toggles to False.
+    legacy_path = tmp_path / "legacy_settings.json"
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "engine": {
+                    "tun_auto_route": False,
+                    "tun_strict_route": False,
+                    "allow_insecure_tls": False,
+                    "tun_mtu": 1390,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    legacy_store = JsonStore(legacy_path, DEFAULT_SETTINGS)
+    migrate_settings_v1310(legacy_store)
+    migrated = legacy_store.load()
+    assert migrated["settings_migration_v1310"] is True
+    assert migrated["engine"]["tun_auto_route"] is True
+    assert migrated["engine"]["tun_strict_route"] is True
+    assert migrated["engine"]["allow_insecure_tls"] is True
+    assert migrated["engine"]["tun_mtu"] == 1390
+
+    # Simulate user toggling strict_route and allow_insecure_tls to False after migration
+    legacy_store.update({"engine": {"tun_strict_route": False, "allow_insecure_tls": False}})
+    migrate_settings_v1310(legacy_store)
+    after_second = legacy_store.load()
+    assert after_second["engine"]["tun_strict_route"] is False
+    assert after_second["engine"]["allow_insecure_tls"] is False
+
+    # Corrupted non-dict engine recovery
+    corrupt_path = tmp_path / "corrupt_settings.json"
+    corrupt_path.write_text(json.dumps({"engine": "broken-string"}), encoding="utf-8")
+    corrupt_store = JsonStore(corrupt_path, DEFAULT_SETTINGS)
+    migrate_settings_v1310(corrupt_store)
+    repaired = corrupt_store.load()
+    assert repaired["settings_migration_v1310"] is True
+    assert isinstance(repaired["engine"], dict)
+    assert repaired["engine"]["tun_auto_route"] is True
+    assert repaired["engine"]["tun_strict_route"] is True
+    assert repaired["engine"]["allow_insecure_tls"] is True
+
+
+def test_v1310_ui_and_js_contracts():
+    """Verify Exit IP dismiss button, ChatGPT dedup, strict-route/insecure UI, and removal of Wi-Fi/Hotkeys."""
+    root = Path(__file__).resolve().parent.parent
+    app_js = (root / "ui" / "app.js").read_text(encoding="utf-8")
+    index_html = (root / "ui" / "index.html").read_text(encoding="utf-8")
+    styles_css = (root / "ui" / "styles.css").read_text(encoding="utf-8")
+    i18n_js = (root / "ui" / "i18n.js").read_text(encoding="utf-8")
+
+    # Dismissible Exit IP box + stale-probe guard
+    assert "btn-dash-health-close" in app_js
+    assert "warpHealthSeq" in app_js
+    assert ".warp-health-close" in styles_css
+
+    # ChatGPT deduplication: no c.chatgpt pill emitted inside the ip_quality loop
+    assert "c.chatgpt" not in app_js
+
+    # Strict route toggle exists without an auto-route disable toggle
+    assert 'id="eng-strict-route"' in index_html
+    assert "eng-auto-route" not in index_html
+    assert "eng-auto-route" not in app_js
+
+    # Allow insecure description says (on by default) and not (off by default)
+    assert "(on by default)" in index_html
+    assert "(on by default)" in i18n_js
+    assert "(off by default)" not in index_html
+    assert "(off by default)" not in i18n_js
+
+    # Removed Wi-Fi Auto-Bypass and Hotkeys references
+    for removed_ref in ("win-wifi-section", "win-hotkeys-section", "renderWifiSettings", "renderHotkeysSettings"):
+        assert removed_ref not in index_html
+        assert removed_ref not in app_js
 
 
 def test_api_bridge_get_status_includes_updater(tmp_path):
