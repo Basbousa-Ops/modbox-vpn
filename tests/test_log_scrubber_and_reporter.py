@@ -267,3 +267,165 @@ def test_scrub_redacts_basic_authorization_headers():
 def test_inspect_logs_summarize_handles_null_event_type():
     out = summarize_reports([{"event_type": None, "summary": "boom"}])
     assert "boom" in out
+
+
+# ---------------------------------------------------------------------------
+# 4. Milestone 2 (v1.3.5): LiveLogs classification, 60KB cap, 2xx debounce, in-flight guard
+# ---------------------------------------------------------------------------
+
+
+def test_live_logs_ignores_core_info_and_benign_process_search(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    import modules.live_logs as ll
+
+    reported: list[str] = []
+    monkeypatch.setattr(ll, "report_error", lambda summary, **kw: reported.append(summary) or True)
+
+    assert ll.classify_log("CORE", "INFO[0001] router: failed to search process: not found") == "System"
+    assert ll.classify_log("CORE", "INFO[0002] process not found for 127.0.0.1:1234") == "System"
+    assert ll.classify_log("CORE", "INFO[0003] found process path: C:\\Windows\\System32\\svchost.exe") == "System"
+    assert ll.classify_log("CORE", "INFO[0004] dns: exchange failed: context deadline exceeded") == "DNS"
+    assert ll.classify_log("CORE", "INFO[0005] outbound/vless[proxy]: connection failed: EOF") == "Proxy"
+    assert ll.classify_log("SYSTEM", "Primary VLESS Reality port 443 failed (timeout); failing over...") == "System"
+
+    assert ll.classify_log("ERROR", "Something broke") == "Errors"
+    assert ll.classify_log("CORE", "ERROR[0006] router: invalid rule") == "Errors"
+    assert ll.classify_log("CORE", "FATAL[0000] configure tun interface: access denied") == "Errors"
+    assert ll.classify_log("CORE", "panic: runtime error: index out of range") == "Errors"
+    assert ll.classify_log("SYSTEM", "Traceback (most recent call last):") == "Errors"
+
+    ctx = SimpleNamespace(
+        data_dir=tmp_path,
+        runner=None,
+        add_log_listener=lambda fn: None,
+    )
+    mod = ll.LiveLogsModule(ctx, {"id": "live_logs", "enabled": True})
+    mod._on_log("CORE", "INFO[0001] router: failed to search process: Access is denied.")
+    mod._on_log("CORE", "INFO[0002] dns: exchange failed: i/o timeout")
+    assert reported == []
+
+    # Genuine error triggers auto-upload
+    mod._on_log("CORE", "ERROR[0007] inbound/tun: failed to start")
+    assert len(reported) == 1
+    assert "inbound/tun: failed to start" in reported[0]
+
+
+def test_live_logs_suppresses_single_missing_default_interface_blip(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    import modules.live_logs as ll
+
+    reported: list[str] = []
+    monkeypatch.setattr(ll, "report_error", lambda summary, **kw: reported.append(summary) or True)
+
+    in_wake = [False]
+    runner = SimpleNamespace(is_in_wake_grace=lambda: in_wake[0])
+    ctx = SimpleNamespace(data_dir=tmp_path, runner=runner, add_log_listener=lambda fn: None)
+    mod = ll.LiveLogsModule(ctx, {"id": "live_logs", "enabled": True})
+
+    # Single blip outside wake grace -> suppressed (must not burn 5-min debounce)
+    mod._on_log("CORE", "ERROR[0010] network: missing default interface")
+    assert reported == []
+
+    # Repeated blip during wake grace -> still suppressed
+    in_wake[0] = True
+    mod._on_log("CORE", "ERROR[0011] network: missing default interface")
+    assert reported == []
+
+    # Second blip outside wake grace within window -> reported
+    in_wake[0] = False
+    mod._on_log("CORE", "ERROR[0012] network: missing default interface")
+    assert len(reported) == 1
+
+
+def test_reporter_advances_debounce_only_on_2xx_and_enforces_in_flight_guard(tmp_path: Path):
+    import threading
+
+    now = [1000.0]
+    statuses = [503, 200]
+    posts: list[bytes] = []
+
+    def post_fn(url: str, key: str, body: bytes) -> int:
+        posts.append(body)
+        return statuses.pop(0)
+
+    reporter = CrashReporter(
+        data_dir=tmp_path,
+        app_version="1.3.5",
+        http_post=post_fn,
+        ingest_url="https://logs.example.com/api/v1/logs",
+        ingest_key="test-key",
+        error_debounce_seconds=300.0,
+        clock=lambda: now[0],
+    )
+
+    # Failed upload returns False and does NOT advance _last_error_ts
+    assert reporter.report_error("transient 503", upload_async=False) is False
+    assert reporter._last_error_ts is None
+
+    # Immediate retry succeeds (200) and advances _last_error_ts
+    now[0] += 1.0
+    assert reporter.report_error("recovered 200", upload_async=False) is True
+    assert reporter._last_error_ts == 1001.0
+    assert len(posts) == 2
+
+    # Concurrent async in-flight guard blocks duplicate upload threads
+    entered = threading.Event()
+    release = threading.Event()
+    async_posts: list[str] = []
+
+    def blocking_post(url: str, key: str, body: bytes) -> int:
+        entered.set()
+        release.wait(timeout=3.0)
+        async_posts.append(json.loads(body.decode("utf-8"))["summary"])
+        return 202
+
+    reporter2 = CrashReporter(
+        data_dir=tmp_path / "r2",
+        app_version="1.3.5",
+        http_post=blocking_post,
+        ingest_url="https://logs.example.com/api/v1/logs",
+        ingest_key="test-key",
+        error_debounce_seconds=0.0,
+    )
+    assert reporter2.report_error("first async", upload_async=True) is True
+    assert entered.wait(timeout=2.0)
+    # While first async upload is in flight, second call is blocked
+    assert reporter2.report_error("concurrent burst", upload_async=True) is False
+    release.set()
+    # Wait for in-flight flag to clear
+    for _ in range(50):
+        if not reporter2._error_in_flight:
+            break
+        threading.Event().wait(0.02)
+    assert async_posts == ["first async"]
+    assert reporter2._error_in_flight is False
+
+
+def test_reporter_enforces_60kb_utf8_payload_cap(tmp_path: Path):
+    from core.crash_reporter import DEFAULT_LOG_INGEST_KEY, DEFAULT_LOG_INGEST_URL, MAX_PAYLOAD_BYTES
+
+    # Without core/_build_ingest.py, defaults remain empty
+    assert DEFAULT_LOG_INGEST_URL == ""
+    assert DEFAULT_LOG_INGEST_KEY == ""
+    assert MAX_PAYLOAD_BYTES <= 60 * 1024
+
+    captured: list[bytes] = []
+    reporter = CrashReporter(
+        data_dir=tmp_path,
+        app_version="1.3.5",
+        http_post=lambda u, k, b: captured.append(b) or 200,
+        ingest_url="https://logs.example.com/api/v1/logs",
+        ingest_key="test-key",
+    )
+
+    huge_logs = [f"[{i:02d}:00:00] [CORE] " + ("عربي-" * 300) for i in range(50)]
+    huge_stack = ("Traceback line 🚀 " * 2000)
+    assert reporter.report_error("huge error", stacktrace=huge_stack, recent_logs=huge_logs, upload_async=False) is True
+    assert len(captured) == 1
+    assert len(captured[0]) <= 60 * 1024
+    parsed = json.loads(captured[0].decode("utf-8"))
+    assert parsed["app_version"] == "1.3.5"
+
+    p = reporter.report_crash("huge crash", stacktrace=huge_stack, recent_logs=huge_logs, upload_async=False)
+    assert p is not None
+    assert len(p.read_bytes()) <= 60 * 1024

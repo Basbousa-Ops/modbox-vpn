@@ -216,6 +216,32 @@ def _hook_windows_session_ending(on_session_end) -> None:
         pass
 
 
+def _hook_windows_power_events(on_suspend, on_resume) -> None:
+    """Hook Windows sleep/resume events without blocking the WinForms/SystemEvents message loop."""
+    if os.name != "nt":
+        return
+    try:
+        from Microsoft.Win32 import PowerModes, SystemEvents
+
+        def _handler(_sender, args) -> None:
+            try:
+                mode = getattr(args, "Mode", None)
+                if mode == PowerModes.Suspend:
+                    on_suspend()
+                elif mode == PowerModes.Resume:
+                    threading.Thread(
+                        target=on_resume,
+                        daemon=True,
+                        name="modbox-power-resume",
+                    ).start()
+            except Exception:
+                pass
+
+        SystemEvents.PowerModeChanged += _handler
+    except Exception:
+        pass
+
+
 def _wait_for_network_ready(
     server_host: str,
     stop_event: threading.Event,
@@ -391,6 +417,12 @@ class ApiBridge:
         st["split_mode"] = split_mod.get_status().get("mode", "global") if split_mod else "global"
         lim_mod = self._ctx.get_module("bandwidth_limiter")
         st["limiter"] = lim_mod.get_status() if lim_mod else {"enabled": False, "global_enabled": False}
+        upd_mod = self._ctx.get_module("updater")
+        st["updater"] = (
+            upd_mod.get_status()
+            if upd_mod
+            else {"enabled": False, "app_update_available": False, "app_update_latest": ""}
+        )
         return st
 
     def connect(self, profile_id: str | None = None) -> dict[str, Any]:
@@ -614,9 +646,9 @@ def main() -> None:
             pass
 
     ctx.add_log_listener(_file_log_sink)
-    app_version = "1.3.2"
+    app_version = "1.3.6"
     try:
-        app_version = str(ctx.manifest.get("version") or "1.3.2")
+        app_version = str(ctx.manifest.get("version") or "1.3.6")
     except Exception:
         pass
     crash_reporter = init_crash_reporter(
@@ -641,6 +673,7 @@ def main() -> None:
     auto_connect_cancelled = threading.Event()
 
     def _cleanup_on_exit() -> None:
+        runner.begin_shutdown(app_exit=True)
         if shutting_down.is_set():
             return
         shutting_down.set()
@@ -668,6 +701,7 @@ def main() -> None:
                 pass
 
     def do_quit(destroy_window: bool = True) -> None:
+        runner.begin_shutdown(app_exit=True)
         if shutting_down.is_set():
             return
         shutting_down.set()
@@ -744,7 +778,15 @@ def main() -> None:
         ).start()
 
     def on_loaded() -> None:
-        _hook_windows_session_ending(lambda: do_quit(destroy_window=False))
+        def _on_session_end() -> None:
+            runner.begin_shutdown(app_exit=True)
+            do_quit(destroy_window=False)
+
+        _hook_windows_session_ending(_on_session_end)
+        _hook_windows_power_events(
+            runner.on_power_suspend,
+            lambda: None if shutting_down.is_set() else runner.on_power_resume(),
+        )
         try:
             window.events.shown.wait(10)
         except Exception:

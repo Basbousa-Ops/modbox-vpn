@@ -235,6 +235,46 @@ html[dir="rtl"] .stat-value.ltr-val {
   color: #fcd34d;
 }
 
+.update-banner {
+  background: linear-gradient(90deg, rgba(229, 184, 75, 0.16), rgba(229, 184, 75, 0.08));
+  border-bottom: 1px solid rgba(229, 184, 75, 0.42);
+  padding: 9px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.update-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  font-weight: 500;
+}
+
+.update-banner-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.update-banner-text {
+  line-height: 1.35;
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .content {
   flex: 1;
   overflow-y: auto;

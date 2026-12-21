@@ -622,3 +622,24 @@ def test_defaults_ui_cleanup_and_safe_out_of_box_config():
     assert DEFAULT_UI_SETTINGS["language"] == "auto"
     assert ks.DEFAULT_KS_DATA["enabled"] is False
 
+
+def test_api_bridge_get_status_includes_updater(tmp_path):
+    root = Path(__file__).resolve().parent.parent
+    shutil.copy(root / "features.json", tmp_path / "features.json")
+    (tmp_path / "bin").mkdir(exist_ok=True)
+    shutil.copy(root / "bin" / "sing-box.exe", tmp_path / "bin" / "sing-box.exe")
+
+    ctx = AppContext(tmp_path)
+    runner = SingboxRunner(ctx)
+    ctx.runner = runner
+    reg = ModuleRegistry(ctx)
+    reg.load_enabled_modules()
+    api = ApiBridge(ctx, runner, reg, lambda: None)
+
+    st = api.get_status()
+    assert "updater" in st
+    assert isinstance(st["updater"], dict)
+    assert st["updater"]["enabled"] is True
+    assert "app_update_available" in st["updater"]
+    assert "app_update_latest" in st["updater"]
+

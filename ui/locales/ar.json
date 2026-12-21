@@ -441,6 +441,9 @@
   "upd.refreshed": "تم التحديث",
   "upd.files_label": "ملفات",
   "upd.file_label": "ملف",
+  "upd.banner_title": "يتوفر تحديث جديد: v{version}",
+  "upd.banner_update_now": "تحديث الآن",
+  "upd.banner_later": "لاحقاً",
 
   "modal.server.title": "محرر إعداد الخادم",
   "modal.server.edit_prefix": "تعديل الخادم:",

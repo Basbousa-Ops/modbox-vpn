@@ -465,3 +465,40 @@ def test_update_app_does_not_quit_when_helper_exits_nonzero(tmp_path: Path):
     assert "exited immediately (code 1)" in res["error"]
     mock_timer.assert_not_called()
     ctx.api_bridge.quit_app.assert_not_called()
+
+
+def test_get_status_exposes_and_reconciles_app_update(tmp_path: Path):
+    mod, _ctx = _make_updater(tmp_path, app_version="1.3.5")
+    cfg = mod._load_migrated_config()
+    cfg["last_check_summary"] = {
+        "app": {
+            "latest": "v1.3.6",
+            "update_available": True,
+            "notes": "Update banner release",
+        }
+    }
+    mod.store.save(cfg)
+
+    st = mod.get_status()
+    assert st["enabled"] is True
+    assert st["app_update_available"] is True
+    assert st["app_update_latest"] == "1.3.6"
+    assert st["app_update_notes"] == "Update banner release"
+
+    # After upgrading to 1.3.6, stale cached summary must not report an update
+    (tmp_path / "app" / "features.json").write_text(
+        json.dumps({"version": "1.3.6"}), encoding="utf-8"
+    )
+    st_after = mod.get_status()
+    assert st_after["app_update_available"] is False
+    assert st_after["app_update_latest"] == ""
+    assert st_after["app_update_notes"] == ""
+
+
+def test_update_banner_locale_keys_present():
+    root = Path(__file__).resolve().parent.parent
+    for locale in ("en.json", "ar.json"):
+        data = json.loads((root / "ui" / "locales" / locale).read_text(encoding="utf-8"))
+        for key in ("upd.banner_title", "upd.banner_update_now", "upd.banner_later"):
+            assert key in data and isinstance(data[key], str) and data[key].strip()
+        assert "{version}" in data["upd.banner_title"]

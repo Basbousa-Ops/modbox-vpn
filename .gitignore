@@ -26,6 +26,8 @@ data/
 *.p12
 .env
 .env.*
+.env.build
+core/_build_ingest.py
 local.properties
 
 # IDE & OS files

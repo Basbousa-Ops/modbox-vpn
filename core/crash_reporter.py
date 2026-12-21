@@ -19,10 +19,19 @@ from typing import Callable, Iterable
 
 from core.log_scrubber import scrub_lines, scrub_text
 
-# Build-time constants (can be injected before PyInstaller freeze); overridden by env vars at runtime.
-DEFAULT_LOG_INGEST_URL: str = ""
-DEFAULT_LOG_INGEST_KEY: str = ""
+try:
+    from core._build_ingest import (
+        DEFAULT_LOG_INGEST_KEY as _BUILD_KEY,
+        DEFAULT_LOG_INGEST_URL as _BUILD_URL,
+    )
+except ImportError:
+    _BUILD_URL, _BUILD_KEY = "", ""
 
+# Build-time constants (can be injected before PyInstaller freeze); overridden by env vars at runtime.
+DEFAULT_LOG_INGEST_URL: str = _BUILD_URL
+DEFAULT_LOG_INGEST_KEY: str = _BUILD_KEY
+
+MAX_PAYLOAD_BYTES: int = 60 * 1024
 MAX_PENDING_FILES: int = 20
 MAX_PENDING_AGE_SECONDS: int = 7 * 24 * 3600
 ERROR_DEBOUNCE_SECONDS: float = 300.0
@@ -84,7 +93,7 @@ class CrashReporter:
     def __init__(
         self,
         data_dir: Path,
-        app_version: str = "1.3.2",
+        app_version: str = "1.3.6",
         recent_logs_provider: Callable[[], Iterable[str]] | None = None,
         http_post: Callable[[str, str, bytes], int] | None = None,
         ingest_url: str | None = None,
@@ -110,6 +119,7 @@ class CrashReporter:
 
         self._lock = threading.RLock()
         self._last_error_ts: float | None = None
+        self._error_in_flight: bool = False
         self._hooks_installed = False
         self._prev_sys_excepthook = None
         self._prev_threading_excepthook = None
@@ -178,6 +188,37 @@ class CrashReporter:
                 except OSError:
                     pass
 
+    @staticmethod
+    def _serialize_payload(payload: dict, max_bytes: int = MAX_PAYLOAD_BYTES) -> bytes:
+        """Serialize payload to UTF-8 JSON capped at max_bytes (<= 60 KB for relay.py)."""
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if len(data) <= max_bytes:
+            return data
+
+        bounded = dict(payload)
+        logs = list(bounded.get("recent_logs") or [])
+        bounded["recent_logs"] = logs
+        while logs:
+            drop = max(1, len(logs) // 2)
+            logs = logs[drop:]
+            bounded["recent_logs"] = logs
+            data = json.dumps(bounded, ensure_ascii=False).encode("utf-8")
+            if len(data) <= max_bytes:
+                return data
+
+        for field in ("stacktrace", "summary"):
+            val = str(bounded.get(field) or "")
+            while val and len(data) > max_bytes:
+                # Shrink aggressively by byte ratio, guaranteed >= 1 char reduction
+                ratio = max(0.1, min(0.85, (max_bytes / max(1, len(data))) * 0.9))
+                new_len = min(len(val) - 1, max(0, int(len(val) * ratio)))
+                val = val[:new_len]
+                bounded[field] = val
+                data = json.dumps(bounded, ensure_ascii=False).encode("utf-8")
+            if len(data) <= max_bytes:
+                return data
+        return data
+
     def enqueue_payload(self, payload: dict) -> Path | None:
         """Synchronously write a scrubbed report to pending_crash_reports/ and enforce bounds."""
         try:
@@ -185,7 +226,7 @@ class CrashReporter:
             ts_ms = int(self._wall_clock() * 1000)
             short_id = uuid.uuid4().hex[:8]
             target = self.pending_dir / f"{ts_ms}_{payload.get('event_type', 'error')}_{short_id}.json"
-            target.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            target.write_bytes(self._serialize_payload(payload))
             self.prune_pending()
             return target
         except Exception:
@@ -269,16 +310,22 @@ class CrashReporter:
         recent_logs: Iterable[str] | None = None,
         upload_async: bool = True,
     ) -> bool:
-        """Record & upload a non-fatal error event, debounced to 1 per 5 minutes."""
+        """Record & upload a non-fatal error event, debounced to 1 successful upload per 5 minutes."""
         if _is_in_reporter():
             return False
         now = self._clock()
         with self._lock:
+            if self._error_in_flight:
+                return False
             if self._last_error_ts is not None and (now - self._last_error_ts) < self._error_debounce_seconds:
                 return False
-            self._last_error_ts = now
+            url, key = self._resolve_config()
+            if not url or not key:
+                return False
+            self._error_in_flight = True
 
         _reentrancy.active = True
+        dispatched_async = False
         try:
             payload = self.build_payload(
                 event_type="error",
@@ -286,23 +333,32 @@ class CrashReporter:
                 stacktrace=stacktrace,
                 recent_logs=recent_logs,
             )
-            payload_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            payload_bytes = self._serialize_payload(payload)
             if upload_async:
                 def _send() -> None:
-                    if _is_in_reporter():
-                        return
                     _reentrancy.active = True
                     try:
-                        self._upload_bytes(payload_bytes)
+                        if self._upload_bytes(payload_bytes):
+                            with self._lock:
+                                self._last_error_ts = self._clock()
                     finally:
                         _reentrancy.active = False
+                        with self._lock:
+                            self._error_in_flight = False
 
                 threading.Thread(target=_send, daemon=True, name="modbox-error-upload").start()
-            else:
-                self._upload_bytes(payload_bytes)
-            return True
+                dispatched_async = True
+                return True
+            ok = self._upload_bytes(payload_bytes)
+            if ok:
+                with self._lock:
+                    self._last_error_ts = self._clock()
+            return ok
         finally:
             _reentrancy.active = False
+            if not dispatched_async:
+                with self._lock:
+                    self._error_in_flight = False
 
     def install_hooks(self) -> None:
         """Install sys.excepthook and threading.excepthook to capture uncaught exceptions."""
@@ -346,7 +402,7 @@ _singleton_lock = threading.Lock()
 
 def init_crash_reporter(
     data_dir: Path,
-    app_version: str = "1.3.2",
+    app_version: str = "1.3.6",
     recent_logs_provider: Callable[[], Iterable[str]] | None = None,
     install_hooks: bool = True,
     flush_async: bool = True,

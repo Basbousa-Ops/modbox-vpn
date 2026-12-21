@@ -3,7 +3,7 @@
 "use strict";
 
 const MAX_LOG_LINES = 600;
-const APP_VERSION = "1.3.0";
+const APP_VERSION = "1.3.6";
 
 const t = (key, fallback) => (window.I18N ? window.I18N.t(key, fallback) : (fallback || key));
 
@@ -44,6 +44,8 @@ const state = {
   warpHealth: null,
   polling: false,
   pollTimer: null,
+  dismissedUpdateVersion: null,
+  lastUpdateBannerSig: null,
   // Diffing signatures to avoid unnecessary DOM / canvas mutations
   lastSidebarSig: null,
   lastHeroSig: null,
@@ -247,9 +249,11 @@ async function applyLanguage(pref, { persist = true, silent = false } = {}) {
   state.lastTrafficSig = null;
   state.lastLimiterSig = null;
   state.lastLanSig = null;
+  state.lastUpdateBannerSig = null;
 
   updateAdminFooterText();
   syncLanguageControls();
+  renderUpdateBanner();
   renderSidebar();
   renderDashboard();
   renderToolSubTabs();
@@ -2628,6 +2632,57 @@ async function refreshUpdater() {
   if (appBtn) {
     appBtn.textContent = aSum && aSum.update_available ? `${t("upd.app_btn_avail")} v${aSum.latest}` : t("upd.app_btn");
   }
+  renderUpdateBanner(aSum && aSum.update_available ? {
+    app_update_available: true,
+    app_update_latest: String(aSum.latest || "").replace(/^[vV]+/, ""),
+    app_update_notes: aSum.notes || "",
+  } : undefined);
+}
+
+function isNewerSemver(candidate, current) {
+  const parse = (v) =>
+    String(v || "")
+      .trim()
+      .replace(/^[vV]+/, "")
+      .split("-")[0]
+      .split(".")
+      .map((n) => parseInt(n, 10) || 0);
+  const a = parse(candidate);
+  const b = parse(current);
+  const len = Math.max(a.length, b.length, 3);
+  for (let i = 0; i < len; i += 1) {
+    const av = a[i] || 0;
+    const bv = b[i] || 0;
+    if (av !== bv) return av > bv;
+  }
+  return false;
+}
+
+function renderUpdateBanner(overrideUpd) {
+  const banner = document.getElementById("update-banner");
+  const textEl = document.getElementById("update-banner-text");
+  if (!banner || !textEl) return;
+
+  const upd = overrideUpd || (state.status && state.status.updater) || {};
+  const latest = String(upd.app_update_latest || "").trim().replace(/^[vV]+/, "");
+  const curVer = String(state.appVersion || APP_VERSION).trim().replace(/^[vV]+/, "");
+  const show =
+    !state.standalone &&
+    upd.app_update_available === true &&
+    !!latest &&
+    isNewerSemver(latest, curVer) &&
+    state.dismissedUpdateVersion !== latest;
+
+  const lang = window.I18N ? window.I18N.effective : "en";
+  const sig = `${show}|${latest}|${lang}`;
+  if (sig === state.lastUpdateBannerSig) return;
+  state.lastUpdateBannerSig = sig;
+
+  banner.classList.toggle("hidden", !show);
+  if (!show) return;
+
+  const tmpl = t("upd.banner_title", "New update available: v{version}");
+  textEl.textContent = tmpl.replace("{version}", latest);
 }
 
 /* ---------------- Quick Import / Clipboard ---------------- */
@@ -3299,6 +3354,24 @@ function bindEvents() {
       if (!res.restarting) await refreshUpdater();
     }, 180000)
   );
+  document.getElementById("btn-banner-update-now")?.addEventListener("click", (ev) =>
+    withBusy(ev.currentTarget, async () => {
+      const res = await callMod("updater_update_app", [false]);
+      if (!res) return;
+      toast(res.message || res.error || "Done", !res.ok);
+      if (!res.restarting) await refreshUpdater();
+    }, 180000)
+  );
+  document.getElementById("btn-banner-dismiss")?.addEventListener("click", () => {
+    const latest = String((state.status && state.status.updater && state.status.updater.app_update_latest) || "")
+      .trim()
+      .replace(/^[vV]+/, "");
+    if (latest) {
+      state.dismissedUpdateVersion = latest;
+    }
+    state.lastUpdateBannerSig = null;
+    renderUpdateBanner();
+  });
   document.getElementById("btn-upd-save")?.addEventListener("click", async () => {
     const res = await callMod("updater_save_settings", [{
       auto_check: document.getElementById("upd-auto-check").checked,
@@ -3447,6 +3520,7 @@ async function pollTick() {
   try {
     state.status = await api().get_status();
     if (document.hidden) return;
+    renderUpdateBanner();
 
     if (state.activeTab === "tab-dashboard") {
       renderDashboard();
@@ -3512,6 +3586,7 @@ function resetRenderSigs() {
   state.lastTrafficSig = null;
   state.lastLimiterSig = null;
   state.lastLanSig = null;
+  state.lastUpdateBannerSig = null;
 }
 
 async function init() {
@@ -3559,6 +3634,7 @@ async function init() {
     document.getElementById("admin-banner")?.classList.toggle("hidden", !!boot.is_admin);
     updateAdminFooterText();
     syncLanguageControls();
+    renderUpdateBanner();
 
     renderSidebar();
     renderToolSubTabs();

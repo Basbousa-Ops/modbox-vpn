@@ -14,7 +14,7 @@
         <div class="brand-logo">M</div>
         <div class="brand-meta">
           <div class="brand-title" id="app-name">ModBox VPN</div>
-          <div class="brand-sub ltr-val" id="core-ver">v1.3.0</div>
+          <div class="brand-sub ltr-val" id="core-ver">v1.3.6</div>
         </div>
       </div>
 
@@ -33,6 +33,19 @@
       <div class="admin-banner hidden" id="admin-banner">
         <span data-i18n="admin.banner">Running without Administrator privileges. TUN Mode &amp; WFP Kill Switch require Admin rights.</span>
         <button class="btn sm primary" id="btn-relaunch-admin" data-i18n="admin.relaunch">Restart as Administrator</button>
+      </div>
+
+      <div class="update-banner hidden" id="update-banner" role="status">
+        <div class="update-banner-left">
+          <span class="update-banner-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          </span>
+          <span class="update-banner-text" id="update-banner-text"></span>
+        </div>
+        <div class="update-banner-actions">
+          <button class="btn sm primary" id="btn-banner-update-now" type="button" data-i18n="upd.banner_update_now">Update Now</button>
+          <button class="btn sm" id="btn-banner-dismiss" type="button" data-i18n="upd.banner_later">Later</button>
+        </div>
       </div>
 
       <div class="content">
@@ -817,7 +830,7 @@
               <div class="about-grid">
                 <div class="stat-card">
                   <div class="stat-label" data-i18n="settings.about.version">App Version</div>
-                  <div class="stat-value mono ltr-val" id="about-app-ver" style="font-size:15px;">v1.3.0</div>
+                  <div class="stat-value mono ltr-val" id="about-app-ver" style="font-size:15px;">v1.3.6</div>
                 </div>
                 <div class="stat-card">
                   <div class="stat-label" data-i18n="settings.about.core">Core Engine</div>
@@ -1030,7 +1043,7 @@
               <div class="grid-2" style="margin-bottom:16px;">
                 <div class="stat-card" style="border-color:rgba(229,184,75,0.4);">
                   <div class="stat-label" data-i18n="upd.app_title">ModBox VPN App (GitHub Releases)</div>
-                  <div class="stat-value mono ltr-val" id="upd-app-ver" style="font-size:18px;">v1.3.0</div>
+                  <div class="stat-value mono ltr-val" id="upd-app-ver" style="font-size:18px;">v1.3.6</div>
                   <div class="stat-sub" id="upd-app-sub" data-i18n="upd.app_sub_default">Automatic official GitHub Releases</div>
                   <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">
                     <button class="btn sm primary" id="btn-upd-app" data-i18n="upd.app_btn">Check &amp; Update App</button>

@@ -43,6 +43,18 @@ def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text or "").strip()
 
 
+def _is_windows_shutting_down() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        # SM_SHUTTINGDOWN = 0x2000
+        return bool(ctypes.windll.user32.GetSystemMetrics(0x2000))
+    except Exception:
+        return False
+
+
 def _graceful_stop_process(proc: subprocess.Popen[bytes], timeout: float = 3.5) -> None:
     """Stop sing-box cleanly so Wintun closes its TUN adapter without leaving stale handles.
 
@@ -127,12 +139,24 @@ class SingboxRunner:
         self._health_check_interval: float = 15.0
         self._health_probe_timeout: float = 4.0
         self._health_fail_threshold: int = 2
+        self._sleep_monitor_thread: threading.Thread | None = None
+        self._sleep_monitor_stop_event: threading.Event | None = None
+        self._sleep_monitor_interval: float = 5.0
+        self._sleep_jump_threshold: float = 15.0
         self._connected_at: float | None = None
         self._active_profile: dict[str, Any] | None = None
         self._runtime: dict[str, Any] = {}
         self._last_config: dict[str, Any] | None = None
         self._last_error: str | None = None
         self._stopping = False
+        self._stopping_event = threading.Event()
+        self._app_shutting_down = threading.Event()
+        self._suspended = False
+        self._wake_grace_until: float = 0.0
+        self._wake_grace_seconds: float = 20.0
+        self._power_reconnect_pending = False
+        self._power_resume_lock = threading.Lock()
+        self._last_power_resume_mono: float = 0.0
         self._connecting = False
         self._cached_core_version: tuple[str, str] | None = None
         self._cached_core_path: tuple[str, Path | None] | None = None
@@ -315,6 +339,9 @@ class SingboxRunner:
             upper = ln.upper()
             if "FATAL" in upper or "ERROR" in upper:
                 return ln
+        for ln in reversed(cleaned):
+            if "WARN" in ln.upper():
+                return ln
         if rc is not None:
             return (
                 f"sing-box exited (code {rc}). "
@@ -483,11 +510,26 @@ class SingboxRunner:
         cloned["port"] = alt_port
         return cloned, alt_port
 
+    def begin_shutdown(self, *, app_exit: bool = False) -> None:
+        """Atomically signal shutdown/disconnect without acquiring _lock."""
+        if app_exit:
+            self._app_shutting_down.set()
+        self._stopping_event.set()
+        self._stop_health_monitor()
+
+    def is_in_wake_grace(self) -> bool:
+        """Return True while system is suspended or within the post-wake grace window."""
+        return self._suspended or (time.monotonic() < self._wake_grace_until)
+
     def _stop_health_monitor(self) -> None:
         ev = self._health_stop_event
         self._health_stop_event = None
         if ev is not None:
             ev.set()
+        sleep_ev = self._sleep_monitor_stop_event
+        self._sleep_monitor_stop_event = None
+        if sleep_ev is not None:
+            sleep_ev.set()
 
     def _start_and_verify_instance(
         self,
@@ -537,29 +579,44 @@ class SingboxRunner:
         self._last_config = config
         payload = json.dumps(config).encode("utf-8")
         max_attempts = 2 if runtime["tun_enabled"] else 1
-        ready_timeout = 12.0 if runtime["tun_enabled"] else 8.0
+        ready_timeout = 20.0 if runtime["tun_enabled"] else 8.0
         last_err = ""
         started_proc: subprocess.Popen[bytes] | None = None
 
         for attempt in range(max_attempts):
+            if self._stopping_event.is_set():
+                return False, None, config, "Cancelled during shutdown."
             startup_lines: list[str] = []
+            startup_lock = threading.Lock()
             try:
                 proc = self._spawn_core(core, payload)
             except Exception as exc:
                 last_err = f"Failed to launch sing-box: {exc}"
-                self.ctx.emit_log("ERROR", last_err)
+                if not self._stopping_event.is_set():
+                    self.ctx.emit_log("ERROR", last_err)
                 break
 
             reader = threading.Thread(
                 target=self._read_output,
-                args=(proc, startup_lines),
+                args=(proc, startup_lines, startup_lock),
                 daemon=True,
                 name="singbox-logs",
             )
             reader.start()
 
-            ready = self._wait_until_ready(proc, clash_port, clash_secret, timeout=ready_timeout)
+            ready = self._wait_until_ready(
+                proc,
+                clash_port,
+                clash_secret,
+                timeout=ready_timeout,
+                startup_lines=startup_lines,
+                startup_lock=startup_lock,
+            )
             if ready:
+                if self._stopping_event.is_set():
+                    _graceful_stop_process(proc, timeout=3.0)
+                    reader.join(timeout=0.5)
+                    return False, None, config, "Cancelled during shutdown."
                 started_proc = proc
                 self._reader_thread = reader
                 break
@@ -569,7 +626,11 @@ class SingboxRunner:
                 _graceful_stop_process(proc, timeout=3.0)
                 rc = proc.poll()
             reader.join(timeout=0.5)
-            last_err = self._extract_startup_error(startup_lines, rc)
+            if self._stopping_event.is_set():
+                return False, None, config, "Cancelled during shutdown."
+            with startup_lock:
+                lines_copy = list(startup_lines)
+            last_err = self._extract_startup_error(lines_copy, rc)
 
             wintun_busy = any(
                 needle in last_err.lower()
@@ -585,12 +646,17 @@ class SingboxRunner:
                     "SYSTEM",
                     "TUN adapter was still releasing from previous session; retrying cleanly in 1.5s...",
                 )
-                time.sleep(1.5)
+                if self._stopping_event.wait(1.5):
+                    return False, None, config, "Cancelled during shutdown."
                 continue
             break
 
         if started_proc is None:
             return False, None, config, last_err or "Failed to start sing-box."
+
+        if self._stopping_event.is_set():
+            _graceful_stop_process(started_proc, timeout=3.0)
+            return False, None, config, "Cancelled during shutdown."
 
         if os.name == "nt" and runtime["tun_enabled"] and engine.get("bypass_lan", True):
             self._apply_windows_mdns_routes(runtime["tun_interface_name"])
@@ -599,15 +665,17 @@ class SingboxRunner:
             self._write_session_marker(True, runtime["tun_interface_name"])
 
         probe_ok, probe_err = self._verify_tunnel_connectivity(started_proc, mixed_port, timeout=6.0)
-        if not probe_ok:
+        if not probe_ok or self._stopping_event.is_set():
             _graceful_stop_process(started_proc, timeout=3.0)
             self._cleanup_windows_mdns_routes()
-            return False, None, config, probe_err
+            return False, None, config, "Cancelled during shutdown." if self._stopping_event.is_set() else probe_err
 
         return True, started_proc, config, ""
 
     def connect(self, profile: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
+            if self._app_shutting_down.is_set():
+                return {"ok": False, "error": "Application is shutting down.", "status": self.get_status()}
             self._stop_health_monitor()
             was_running = self.is_running
             if was_running:
@@ -615,6 +683,10 @@ class SingboxRunner:
                 # Give Windows NDIS/Wintun a brief settle window after clean shutdown
                 # so rapid reconnects (e.g. Apply & Reconnect) never race the closing adapter.
                 time.sleep(0.35)
+            if self._app_shutting_down.is_set():
+                return {"ok": False, "error": "Application is shutting down.", "status": self.get_status()}
+            self._stopping_event.clear()
+            self._power_reconnect_pending = False
 
             core = self.find_core_binary()
             if not core:
@@ -850,7 +922,7 @@ class SingboxRunner:
             ok, started_proc, config, err_msg = self._start_and_verify_instance(
                 target_profile=profile, **instance_kwargs
             )
-            if not ok and fallback_info is not None:
+            if not ok and fallback_info is not None and not self._stopping_event.is_set():
                 fb_profile, alt_port = fallback_info
                 self.ctx.emit_log(
                     "SYSTEM",
@@ -868,7 +940,9 @@ class SingboxRunner:
                         f"Connected via VLESS Reality alternate port {alt_port}.",
                     )
 
-            if not ok or started_proc is None:
+            if not ok or started_proc is None or self._stopping_event.is_set():
+                if started_proc is not None:
+                    _graceful_stop_process(started_proc, timeout=3.0)
                 self._stopping = True
                 self._proc = None
                 self._cleanup_windows_mdns_routes()
@@ -876,8 +950,13 @@ class SingboxRunner:
                 self._stop_masque_relay()
                 self._connected_at = None
                 self._runtime = {}
-                self._last_error = err_msg or "Failed to start sing-box."
                 self._write_session_marker(False)
+                if self._stopping_event.is_set():
+                    self._last_error = None
+                    if self.ctx.registry:
+                        self.ctx.registry.dispatch("on_disconnected")
+                    return {"ok": False, "error": "Connection cancelled.", "status": self.get_status()}
+                self._last_error = err_msg or "Failed to start sing-box."
                 self.ctx.emit_log("ERROR", self._last_error)
                 if self.ctx.registry:
                     self.ctx.registry.dispatch("on_disconnected")
@@ -895,6 +974,16 @@ class SingboxRunner:
                 target=self._watch_process, args=(self._proc,), daemon=True, name="singbox-watch"
             )
             self._watcher_thread.start()
+
+            sleep_stop_event = threading.Event()
+            self._sleep_monitor_stop_event = sleep_stop_event
+            self._sleep_monitor_thread = threading.Thread(
+                target=self._watch_sleep_jump,
+                args=(self._proc, sleep_stop_event),
+                daemon=True,
+                name="singbox-sleep-mon",
+            )
+            self._sleep_monitor_thread.start()
 
             if not failover_active and fallback_info is not None:
                 fb_profile, alt_port = fallback_info
@@ -1083,23 +1172,29 @@ class SingboxRunner:
                 pass
 
     def disconnect(self) -> dict[str, Any]:
+        self.begin_shutdown()
         with self._lock:
-            self._stopping = True
-            self._stop_health_monitor()
-            proc = self._proc
-            self._proc = None
-            if proc is not None and proc.poll() is None:
-                self.ctx.emit_log("SYSTEM", "Stopping sing-box core...")
-                _graceful_stop_process(proc, timeout=3.5)
-            self._cleanup_windows_mdns_routes()
-            self._stop_ssh_relay()
-            self._stop_masque_relay()
-            self._connected_at = None
-            self._runtime = {}
-            self._write_session_marker(False)
-            if self.ctx.registry:
-                self.ctx.registry.dispatch("on_disconnected")
-            return {"ok": True, "status": self.get_status()}
+            try:
+                self._stopping = True
+                self._power_reconnect_pending = False
+                self._stop_health_monitor()
+                proc = self._proc
+                self._proc = None
+                if proc is not None and proc.poll() is None:
+                    self.ctx.emit_log("SYSTEM", "Stopping sing-box core...")
+                    _graceful_stop_process(proc, timeout=3.5)
+                self._cleanup_windows_mdns_routes()
+                self._stop_ssh_relay()
+                self._stop_masque_relay()
+                self._connected_at = None
+                self._runtime = {}
+                self._write_session_marker(False)
+                if self.ctx.registry:
+                    self.ctx.registry.dispatch("on_disconnected")
+                return {"ok": True, "status": self.get_status()}
+            finally:
+                if not self._app_shutting_down.is_set():
+                    self._stopping_event.clear()
 
     def _write_session_marker(
         self,
@@ -1169,6 +1264,8 @@ class SingboxRunner:
         deadline = time.time() + timeout
         last_reason = "no response"
         for url in probe_urls:
+            if self._stopping_event.is_set():
+                return False, "Stopped during connectivity check."
             if proc.poll() is not None:
                 return False, "sing-box exited during connectivity check."
             rem = deadline - time.time()
@@ -1454,14 +1551,35 @@ class SingboxRunner:
         return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def _wait_until_ready(
-        self, proc: subprocess.Popen[bytes], clash_port: int, clash_secret: str, timeout: float
+        self,
+        proc: subprocess.Popen[bytes],
+        clash_port: int,
+        clash_secret: str,
+        timeout: float,
+        startup_lines: list[str] | None = None,
+        startup_lock: threading.Lock | None = None,
     ) -> bool:
-        deadline = time.time() + timeout
+        start_ts = time.monotonic()
+        deadline = start_ts + timeout
+        max_deadline = start_ts + min(30.0, timeout + 10.0)
+        extended = False
         url = f"http://127.0.0.1:{clash_port}/version"
         headers = {"Authorization": f"Bearer {clash_secret}"} if clash_secret else {}
         opener = self._build_loopback_opener()
-        while time.time() < deadline:
-            if proc.poll() is not None:
+        while True:
+            if self._stopping_event.is_set() or proc.poll() is not None:
+                return False
+            if time.monotonic() >= deadline:
+                if not extended and startup_lines is not None and deadline < max_deadline:
+                    if startup_lock is not None:
+                        with startup_lock:
+                            snapshot = list(startup_lines)
+                    else:
+                        snapshot = list(startup_lines)
+                    if any("open interface take too much time" in ln.lower() for ln in snapshot):
+                        deadline = max_deadline
+                        extended = True
+                        continue
                 return False
             try:
                 req = urllib.request.Request(url, headers=headers)
@@ -1469,11 +1587,14 @@ class SingboxRunner:
                     if resp.status == 200:
                         return True
             except Exception:
-                time.sleep(0.15)
-        return False
+                if self._stopping_event.wait(0.15):
+                    return False
 
     def _read_output(
-        self, proc: subprocess.Popen[bytes], startup_lines: list[str] | None = None
+        self,
+        proc: subprocess.Popen[bytes],
+        startup_lines: list[str] | None = None,
+        startup_lock: threading.Lock | None = None,
     ) -> None:
         if not proc.stdout:
             return
@@ -1483,8 +1604,13 @@ class SingboxRunner:
                     break
                 text = raw_line.decode("utf-8", errors="replace").rstrip()
                 if text:
-                    if startup_lines is not None and len(startup_lines) < 80:
-                        startup_lines.append(text)
+                    if startup_lines is not None:
+                        if startup_lock is not None:
+                            with startup_lock:
+                                if len(startup_lines) < 80:
+                                    startup_lines.append(text)
+                        elif len(startup_lines) < 80:
+                            startup_lines.append(text)
                     self.ctx.emit_log("CORE", text)
         except Exception:
             pass
@@ -1501,19 +1627,129 @@ class SingboxRunner:
         while not stop_event.is_set():
             if stop_event.wait(self._health_check_interval):
                 return
-            if proc.poll() is not None:
+            if self._stopping_event.is_set() or proc.poll() is not None:
                 return
+            if self.is_in_wake_grace():
+                consecutive_failures = 0
+                continue
             probe_ok, _probe_err = self._verify_tunnel_connectivity(
                 proc, mixed_port, timeout=self._health_probe_timeout
             )
-            if stop_event.is_set():
+            if stop_event.is_set() or self._stopping_event.is_set():
                 return
+            if self.is_in_wake_grace():
+                consecutive_failures = 0
+                continue
             if probe_ok:
                 consecutive_failures = 0
                 continue
             consecutive_failures += 1
             if consecutive_failures >= self._health_fail_threshold:
                 self._perform_runtime_failover(proc, stop_event, fallback_ctx)
+                return
+
+    def _wait_network_after_resume(self, timeout: float = 15.0) -> bool:
+        """Wait briefly for physical network interface/DNS readiness after wake from sleep."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            if self._stopping_event.is_set():
+                return False
+            for host, port in (("1.1.1.1", 443), ("1.1.1.1", 53), ("8.8.8.8", 53)):
+                try:
+                    with socket.create_connection((host, port), timeout=1.2):
+                        return True
+                except OSError:
+                    continue
+            if time.monotonic() >= deadline:
+                return False
+            if self._stopping_event.wait(0.8):
+                return False
+
+    def on_power_suspend(self) -> None:
+        """Mark suspend/wake-grace window so standby blips never trigger false error spam."""
+        if self._stopping_event.is_set():
+            return
+        with self._state_lock:
+            self._suspended = True
+            self._wake_grace_until = time.monotonic() + self._wake_grace_seconds
+        if self.is_running or self._power_reconnect_pending:
+            self.ctx.emit_log("SYSTEM", "System suspending; armed VPN wake-grace protection.")
+
+    def on_power_resume(self, *, wait_timeout: float = 15.0) -> dict[str, Any]:
+        """Recover stalled TUN/proxy sockets cleanly after Windows sleep/Modern Standby."""
+        if self._stopping_event.is_set():
+            return {"ok": False, "action": "cancelled"}
+
+        with self._state_lock:
+            self._suspended = False
+            self._wake_grace_until = time.monotonic() + self._wake_grace_seconds
+
+        if not self._power_resume_lock.acquire(blocking=False):
+            return {"ok": True, "action": "already_resuming"}
+        try:
+            now_mono = time.monotonic()
+            if self._last_power_resume_mono and (now_mono - self._last_power_resume_mono) < 4.0 and not self._power_reconnect_pending:
+                return {"ok": True, "action": "debounced"}
+            self._last_power_resume_mono = now_mono
+
+            if self._stopping_event.is_set():
+                return {"ok": False, "action": "cancelled"}
+
+            proc = self._proc
+            running = proc is not None and proc.poll() is None
+            if not running and not self._power_reconnect_pending:
+                return {"ok": True, "action": "idle"}
+
+            prof = self._active_profile
+            if not prof:
+                self._power_reconnect_pending = False
+                return {"ok": True, "action": "no_profile"}
+
+            self._wait_network_after_resume(timeout=wait_timeout)
+            if self._stopping_event.is_set():
+                return {"ok": False, "action": "cancelled"}
+
+            proc = self._proc
+            if proc is not None and proc.poll() is None and not self._power_reconnect_pending:
+                mixed_port = int(self._runtime.get("mixed_port") or 0)
+                if mixed_port:
+                    probe_ok, _ = self._verify_tunnel_connectivity(proc, mixed_port, timeout=3.0)
+                    if probe_ok:
+                        self.ctx.emit_log("SYSTEM", "System resumed from sleep; active VPN tunnel is healthy.")
+                        return {"ok": True, "action": "healthy"}
+
+            self._power_reconnect_pending = False
+            self.ctx.emit_log("SYSTEM", "System resumed from sleep; reconnecting VPN cleanly...")
+            res = self.connect(prof)
+            return {"ok": bool(res.get("ok")), "action": "reconnected", "result": res}
+        finally:
+            self._power_resume_lock.release()
+
+    def _watch_sleep_jump(self, proc: subprocess.Popen[bytes], stop_event: threading.Event) -> None:
+        """Detect sleep/hibernation across ALL active profiles via wall-clock vs monotonic drift."""
+        prev_mono = time.monotonic()
+        prev_wall = time.time()
+        while not stop_event.is_set() and not self._stopping_event.is_set():
+            if stop_event.wait(self._sleep_monitor_interval):
+                return
+            if self._stopping_event.is_set() or proc.poll() is not None:
+                return
+            now_mono = time.monotonic()
+            now_wall = time.time()
+            drift = (now_wall - prev_wall) - (now_mono - prev_mono)
+            prev_mono = now_mono
+            prev_wall = now_wall
+            if drift > self._sleep_jump_threshold:
+                with self._state_lock:
+                    self._wake_grace_until = max(
+                        self._wake_grace_until,
+                        now_mono + self._wake_grace_seconds,
+                    )
+                self.ctx.emit_log(
+                    "SYSTEM",
+                    f"Detected system sleep/wake jump ({int(drift)}s); verifying VPN tunnel...",
+                )
+                self.on_power_resume()
                 return
 
     def _perform_runtime_failover(
@@ -1573,8 +1809,11 @@ class SingboxRunner:
 
     def _watch_process(self, proc: subprocess.Popen[bytes]) -> None:
         rc = proc.wait()
+        if self._stopping_event.is_set():
+            return
+        trigger_resume = False
         with self._lock:
-            if self._stopping or self._proc is not proc:
+            if self._stopping_event.is_set() or self._stopping or self._proc is not proc:
                 return
             self._stop_health_monitor()
             self._proc = None
@@ -1583,7 +1822,27 @@ class SingboxRunner:
             self._stop_masque_relay()
             self._connected_at = None
             self._write_session_marker(False)
-            self._last_error = f"sing-box stopped unexpectedly (exit code {rc})."
-            self.ctx.emit_log("ERROR", self._last_error)
-            if self.ctx.registry:
-                self.ctx.registry.dispatch("on_disconnected")
+
+            if rc in (1073807364, -1073807364) or _is_windows_shutting_down():
+                self._last_error = None
+                if self.ctx.registry:
+                    self.ctx.registry.dispatch("on_disconnected")
+                return
+
+            if self.is_in_wake_grace() and self._active_profile is not None:
+                self._last_error = None
+                self._power_reconnect_pending = True
+                self.ctx.emit_log(
+                    "SYSTEM",
+                    f"sing-box exited during standby/wake grace (code {rc}); deferring to clean reconnect.",
+                )
+                trigger_resume = not self._suspended
+                if self.ctx.registry:
+                    self.ctx.registry.dispatch("on_disconnected")
+            else:
+                self._last_error = f"sing-box stopped unexpectedly (exit code {rc})."
+                self.ctx.emit_log("ERROR", self._last_error)
+                if self.ctx.registry:
+                    self.ctx.registry.dispatch("on_disconnected")
+        if trigger_resume:
+            threading.Thread(target=self.on_power_resume, daemon=True, name="modbox-wake-reconnect").start()

@@ -441,6 +441,9 @@
   "upd.refreshed": "Refreshed",
   "upd.files_label": "files",
   "upd.file_label": "file",
+  "upd.banner_title": "New update available: v{version}",
+  "upd.banner_update_now": "Update Now",
+  "upd.banner_later": "Later",
 
   "modal.server.title": "Server Config Editor",
   "modal.server.edit_prefix": "Edit Server:",

@@ -336,8 +336,8 @@ class UpdaterModule(BaseModule):
             except Exception:
                 pass
         if self.ctx.registry:
-            return str(self.ctx.registry.get_manifest().get("version") or "1.3.0")
-        return "1.3.0"
+            return str(self.ctx.registry.get_manifest().get("version") or "1.3.6")
+        return "1.3.6"
 
     def _find_usque_path(self) -> Path | None:
         candidates = [
@@ -1337,10 +1337,20 @@ try {{
     def get_status(self) -> dict[str, Any]:
         cfg = self._load_migrated_config()
         summary = cfg.get("last_check_summary") or {}
+        app_sum = summary.get("app") or {}
+        cur_ver = self._current_app_version()
+        raw_latest = str(app_sum.get("latest") or "").strip().lstrip("vV")
+        app_avail = bool(
+            app_sum.get("update_available")
+            and raw_latest
+            and is_newer_version(raw_latest, cur_ver)
+        )
         return {
             "enabled": True,
             "auto_check": bool(cfg.get("auto_check", True)),
-            "app_update_available": bool((summary.get("app") or {}).get("update_available")),
+            "app_update_available": app_avail,
+            "app_update_latest": raw_latest if app_avail else "",
+            "app_update_notes": str(app_sum.get("notes") or "") if app_avail else "",
             "core_update_available": bool((summary.get("core") or {}).get("update_available")),
             "wintun_update_available": bool((summary.get("wintun") or {}).get("update_available")),
         }
