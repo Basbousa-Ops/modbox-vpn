@@ -673,9 +673,9 @@ def main() -> None:
             pass
 
     ctx.add_log_listener(_file_log_sink)
-    app_version = "1.3.8"
+    app_version = "1.3.9"
     try:
-        app_version = str(ctx.manifest.get("version") or "1.3.8")
+        app_version = str(ctx.manifest.get("version") or "1.3.9")
     except Exception:
         pass
     crash_reporter = init_crash_reporter(

@@ -1,24 +1,25 @@
 :root {
   color-scheme: dark;
-  --bg: #0b0d12;
-  --bg-elev: #121620;
-  --bg-card: #161b27;
-  --bg-card-hover: #1c2231;
+  --bg: #080a0f;
+  --bg-elev: #0d111a;
+  --bg-card: rgba(20, 25, 38, 0.78);
+  --bg-card-hover: rgba(28, 35, 52, 0.88);
   --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --text: #eef2f7;
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --highlight-top: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --text: #f1f5f9;
   --text-muted: #8b95a7;
   --accent: #e5b84b;
   --accent-soft: rgba(229, 184, 75, 0.14);
-  --accent-glow: rgba(229, 184, 75, 0.35);
+  --accent-glow: rgba(229, 184, 75, 0.38);
   --green: #22c55e;
-  --green-soft: rgba(34, 197, 94, 0.15);
+  --green-soft: rgba(34, 197, 94, 0.16);
   --red: #ef4444;
-  --red-soft: rgba(239, 68, 68, 0.15);
+  --red-soft: rgba(239, 68, 68, 0.16);
   --blue: #38bdf8;
-  --blue-soft: rgba(56, 189, 248, 0.15);
-  --radius: 14px;
-  --radius-sm: 9px;
+  --blue-soft: rgba(56, 189, 248, 0.16);
+  --radius: 16px;
+  --radius-sm: 10px;
 }
 
 body[data-theme="emerald-velvet"] {
@@ -83,13 +84,13 @@ html[dir="rtl"] .stat-value.ltr-val {
 
 /* Sidebar */
 .sidebar {
-  width: 228px;
-  min-width: 228px;
-  background: var(--bg-elev);
+  width: 232px;
+  min-width: 232px;
+  background: linear-gradient(180deg, rgba(13, 17, 26, 0.96) 0%, rgba(9, 12, 19, 0.98) 100%);
   border-inline-end: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  padding: 16px 12px;
+  padding: 18px 13px;
 }
 
 .brand {
@@ -153,9 +154,10 @@ html[dir="rtl"] .stat-value.ltr-val {
 }
 
 .nav-item.active {
-  background: var(--accent-soft);
+  background: linear-gradient(135deg, var(--accent-soft) 0%, rgba(255, 255, 255, 0.03) 100%);
   color: var(--accent);
-  border-color: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.1);
+  box-shadow: var(--highlight-top), 0 4px 14px rgba(0, 0, 0, 0.22);
   font-weight: 600;
 }
 
@@ -300,10 +302,13 @@ html[dir="rtl"] .stat-value.ltr-val {
 /* Cards & grids */
 .card {
   background: var(--bg-card);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 16px 18px;
+  padding: 18px 20px;
   margin-bottom: 16px;
+  box-shadow: var(--highlight-top), 0 8px 24px rgba(0, 0, 0, 0.26);
 }
 .card-title {
   font-size: 14px;
@@ -331,44 +336,46 @@ html[dir="rtl"] .stat-value.ltr-val {
 .hero-connect {
   display: flex;
   align-items: center;
-  gap: 28px;
-  padding: 24px 28px;
-  background: radial-gradient(circle at top right, rgba(229, 184, 75, 0.06), transparent 55%),
-              linear-gradient(135deg, var(--bg-card) 0%, rgba(18, 22, 32, 0.92) 100%);
-  border-color: var(--border-strong);
+  gap: 30px;
+  padding: 28px 30px;
+  background: radial-gradient(circle at 85% 15%, var(--accent-soft), transparent 52%),
+              linear-gradient(145deg, rgba(22, 28, 42, 0.9) 0%, rgba(12, 16, 25, 0.94) 100%);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--highlight-top), 0 16px 40px rgba(0, 0, 0, 0.38);
 }
 
 .power-btn {
-  width: 130px;
-  height: 130px;
-  min-width: 130px;
+  width: 136px;
+  height: 136px;
+  min-width: 136px;
   border-radius: 50%;
-  border: 2.5px solid var(--border-strong);
-  background: radial-gradient(circle at 35% 30%, #242c3e, #121620);
+  border: 2px solid var(--border-strong);
+  background: radial-gradient(circle at 35% 28%, #263046, #111622);
   color: var(--text);
   cursor: pointer;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: 8px;
   font-family: inherit;
   font-weight: 700;
   font-size: 12.5px;
-  transition: all 0.2s ease;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  letter-spacing: 0.6px;
+  transition: transform 0.2s ease, box-shadow 0.25s ease, border-color 0.2s ease;
+  box-shadow: inset 0 2px 4px rgba(255, 255, 255, 0.08), 0 12px 32px rgba(0, 0, 0, 0.5);
 }
-.power-btn:hover { border-color: var(--accent); transform: scale(1.03); }
+.power-btn:hover { border-color: var(--accent); transform: scale(1.035); box-shadow: 0 0 26px var(--accent-soft), 0 14px 34px rgba(0, 0, 0, 0.55); }
 .power-btn.connected {
   border-color: var(--green);
-  background: radial-gradient(circle at 35% 30%, rgba(34, 197, 94, 0.32), #0e1c16);
-  box-shadow: 0 0 34px rgba(34, 197, 94, 0.3);
+  background: radial-gradient(circle at 35% 28%, rgba(34, 197, 94, 0.36), #0c1b15);
+  box-shadow: 0 0 0 6px rgba(34, 197, 94, 0.12), 0 0 42px rgba(34, 197, 94, 0.38);
   color: #86efac;
 }
 .power-btn.connecting {
   border-color: var(--accent);
-  background: radial-gradient(circle at 35% 30%, var(--accent-soft), #171923);
-  box-shadow: 0 0 28px var(--accent-glow);
+  background: radial-gradient(circle at 35% 28%, var(--accent-soft), #161a26);
+  box-shadow: 0 0 0 6px var(--accent-soft), 0 0 36px var(--accent-glow);
   color: var(--accent);
   animation: powerPulse 1.3s ease-in-out infinite;
 }
@@ -1342,6 +1349,17 @@ details.ai-tool-chip > summary .ai-tool-sum {
   font-size: 11px;
   color: var(--text-muted);
   margin-top: 2px;
+}
+
+.presets-empty {
+  grid-column: 1 / -1;
+  padding: 20px 16px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 13px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.02);
 }
 
 .section-divider {

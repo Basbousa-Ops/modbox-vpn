@@ -17,94 +17,9 @@ FETCH_TIMEOUT = 5.0
 
 DEFAULT_PRESETS_PAYLOAD: dict[str, Any] = {
     "schema_version": 1,
-    "version": 1,
-    "updated_at": "2026-12-21T18:00:00Z",
-    "presets": [
-        {
-            "id": "youtube",
-            "name": "YouTube",
-            "name_ar": "يوتيوب",
-            "icon": "▶️",
-            "category": "streaming",
-            "default_action": "proxy",
-            "windows_processes": [],
-            "android_packages": ["com.google.android.youtube"],
-            "domains": ["youtube.com", "googlevideo.com", "ytimg.com", "youtu.be"],
-            "ip_cidrs": [],
-        },
-        {
-            "id": "discord",
-            "name": "Discord",
-            "name_ar": "ديسكورد",
-            "icon": "💬",
-            "category": "social",
-            "default_action": "proxy",
-            "windows_processes": ["Discord.exe"],
-            "android_packages": ["com.discord"],
-            "domains": ["discord.com", "discord.gg", "discordapp.com", "discord.media"],
-            "ip_cidrs": [],
-        },
-        {
-            "id": "openai",
-            "name": "OpenAI / ChatGPT",
-            "name_ar": "شات جي بي تي",
-            "icon": "🤖",
-            "category": "ai",
-            "default_action": "proxy",
-            "windows_processes": [],
-            "android_packages": ["com.openai.chatgpt"],
-            "domains": ["openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com"],
-            "ip_cidrs": [],
-        },
-        {
-            "id": "egyptian_banks",
-            "name": "Egyptian Banks",
-            "name_ar": "البنوك المصرية",
-            "icon": "🏦",
-            "category": "banking",
-            "default_action": "direct",
-            "windows_processes": [],
-            "android_packages": ["com.cib.cibmobile", "com.nbe.alahlynet", "com.instapay.egypt"],
-            "domains": ["cibeg.com", "nbe.com.eg", "banquemisr.com", "instapay.eg", "fawry.com"],
-            "ip_cidrs": [],
-        },
-        {
-            "id": "gaming",
-            "name": "Gaming (Steam / Riot / Epic)",
-            "name_ar": "الألعاب",
-            "icon": "🎮",
-            "category": "gaming",
-            "default_action": "direct",
-            "windows_processes": ["steam.exe", "RiotClientServices.exe", "EpicGamesLauncher.exe"],
-            "android_packages": [],
-            "domains": ["steampowered.com", "steamcommunity.com", "riotgames.com", "epicgames.com"],
-            "ip_cidrs": [],
-        },
-        {
-            "id": "netflix",
-            "name": "Netflix",
-            "name_ar": "نتفليكس",
-            "icon": "🎬",
-            "category": "streaming",
-            "default_action": "proxy",
-            "windows_processes": [],
-            "android_packages": ["com.netflix.mediaclient"],
-            "domains": ["netflix.com", "nflxvideo.net", "nflximg.net", "nflxso.net"],
-            "ip_cidrs": [],
-        },
-        {
-            "id": "telegram",
-            "name": "Telegram",
-            "name_ar": "تيليجرام",
-            "icon": "✈️",
-            "category": "messaging",
-            "default_action": "proxy",
-            "windows_processes": ["Telegram.exe"],
-            "android_packages": ["org.telegram.messenger"],
-            "domains": ["telegram.org", "t.me", "tdesktop.com"],
-            "ip_cidrs": ["91.108.4.0/22", "91.108.56.0/22", "149.154.160.0/20"],
-        },
-    ],
+    "version": 2,
+    "updated_at": "2026-12-21T18:56:00Z",
+    "presets": [],
 }
 
 
@@ -125,7 +40,7 @@ class PresetsClientModule(BaseModule):
         threading.Thread(target=self.refresh_presets, name="ModBoxPresetsSync", daemon=True).start()
 
     def refresh_presets(self, url: str = PRESETS_URL, timeout: float = FETCH_TIMEOUT) -> dict[str, Any]:
-        headers = {"User-Agent": "ModBoxVPN/1.3.8", "Accept": "application/json"}
+        headers = {"User-Agent": "ModBoxVPN/1.3.9", "Accept": "application/json"}
         with self._lock:
             if self._etag:
                 headers["If-None-Match"] = self._etag

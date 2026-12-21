@@ -14,7 +14,7 @@
         <div class="brand-logo">M</div>
         <div class="brand-meta">
           <div class="brand-title" id="app-name">ModBox VPN</div>
-          <div class="brand-sub ltr-val" id="core-ver">v1.3.7</div>
+          <div class="brand-sub ltr-val" id="core-ver">v1.3.9</div>
         </div>
       </div>
 
@@ -99,91 +99,6 @@
               <button class="btn" id="btn-empty-import" type="button" data-i18n="home.btn.import">Import Config / Link</button>
               <button class="btn" id="btn-empty-file" type="button" data-i18n="servers.import_wg_conf">Import .conf File</button>
             </div>
-          </div>
-
-          <!-- Quick Controls & Protection Grid (v1.3.8) -->
-          <div class="quick-controls-grid" id="dash-quick-controls">
-            <div class="qc-card">
-              <div class="qc-head">
-                <span class="qc-icon" aria-hidden="true">🛡️</span>
-                <div class="qc-title-wrap">
-                  <div class="qc-title" data-i18n="qc.tun.title">TUN / Helper</div>
-                  <div class="qc-sub" id="qc-tun-sub" data-i18n="qc.tun.sub">System-wide virtual adapter</div>
-                </div>
-                <label class="switch"><input type="checkbox" id="qc-tun-toggle" /><span class="slider"></span></label>
-              </div>
-            </div>
-
-            <div class="qc-card qc-clickable" id="qc-ipq-card">
-              <div class="qc-head">
-                <span class="qc-icon" aria-hidden="true">🌐</span>
-                <div class="qc-title-wrap">
-                  <div class="qc-title" data-i18n="qc.ipq.title">IP Quality &amp; Risk</div>
-                  <div class="qc-sub" id="dash-ip-quality-badge" data-i18n="qc.ipq.idle">Click to analyze exit IP</div>
-                </div>
-                <button class="btn sm" id="btn-dash-ip-quality" type="button" data-i18n="qc.ipq.check">Check</button>
-              </div>
-            </div>
-
-            <div class="qc-card qc-clickable" id="qc-presets-card">
-              <div class="qc-head">
-                <span class="qc-icon" aria-hidden="true">⚡</span>
-                <div class="qc-title-wrap">
-                  <div class="qc-title" data-i18n="qc.presets.title">Service Presets</div>
-                  <div class="qc-sub" id="dash-presets-badge" data-i18n="qc.presets.sub">1-click routing rules</div>
-                </div>
-                <button class="btn sm" id="btn-qc-open-presets" type="button" data-i18n="qc.open">Open</button>
-              </div>
-            </div>
-
-            <div class="qc-card">
-              <div class="qc-head">
-                <span class="qc-icon" aria-hidden="true">📶</span>
-                <div class="qc-title-wrap">
-                  <div class="qc-title" data-i18n="qc.wifi.title">Wi-Fi Auto-Bypass</div>
-                  <div class="qc-sub ltr-val" id="dash-wifi-ssid" data-i18n="qc.wifi.none">No Wi-Fi detected</div>
-                </div>
-                <label class="switch"><input type="checkbox" id="qc-wifi-toggle" /><span class="slider"></span></label>
-              </div>
-            </div>
-
-            <div class="qc-card">
-              <div class="qc-head">
-                <span class="qc-icon" aria-hidden="true">🔍</span>
-                <div class="qc-title-wrap">
-                  <div class="qc-title" data-i18n="qc.sniffer.title">Protocol Sniffer</div>
-                  <div class="qc-sub" data-i18n="qc.sniffer.sub">Smart domain detection (no Fake-IP)</div>
-                </div>
-                <label class="switch"><input type="checkbox" id="qc-sniffer-toggle" /><span class="slider"></span></label>
-              </div>
-            </div>
-
-            <div class="qc-card">
-              <div class="qc-head">
-                <span class="qc-icon" aria-hidden="true">⌨️</span>
-                <div class="qc-title-wrap">
-                  <div class="qc-title" data-i18n="qc.hk_backup.title">Hotkeys &amp; Backup</div>
-                  <div class="qc-sub ltr-val" id="dash-hk-badge">Ctrl+Shift+M</div>
-                </div>
-                <div style="display:flex; gap:4px;">
-                  <button class="btn sm" id="btn-qc-export" type="button" data-i18n="backup.export_short">Export</button>
-                  <button class="btn sm" id="btn-qc-import" type="button" data-i18n="backup.import_short">Import</button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- IP Quality / Risk Report Card (v1.3.8) -->
-          <div class="card ip-quality-card hidden" id="dash-ip-quality-card">
-            <div class="card-title">
-              <span data-i18n="ipq.title">IP Quality &amp; Service Accessibility Report</span>
-              <div style="display:flex; align-items:center; gap:8px;">
-                <span class="pill" id="ipq-risk-pill">--</span>
-                <button class="btn sm" id="btn-ipq-close" type="button" data-i18n="common.close">Close</button>
-              </div>
-            </div>
-            <div class="ipq-meta-grid" id="ipq-meta-grid"></div>
-            <div class="ipq-checks-grid" id="ipq-checks-grid"></div>
           </div>
 
           <div class="grid-4" style="margin-bottom: 16px;">
@@ -938,7 +853,7 @@
               <div class="about-grid">
                 <div class="stat-card">
                   <div class="stat-label" data-i18n="settings.about.version">App Version</div>
-                  <div class="stat-value mono ltr-val" id="about-app-ver" style="font-size:15px;">v1.3.7</div>
+                  <div class="stat-value mono ltr-val" id="about-app-ver" style="font-size:15px;">v1.3.9</div>
                 </div>
                 <div class="stat-card">
                   <div class="stat-label" data-i18n="settings.about.core">Core Engine</div>
@@ -1218,7 +1133,7 @@
               <div class="grid-2" style="margin-bottom:16px;">
                 <div class="stat-card" style="border-color:rgba(229,184,75,0.4);">
                   <div class="stat-label" data-i18n="upd.app_title">ModBox VPN App (GitHub Releases)</div>
-                  <div class="stat-value mono ltr-val" id="upd-app-ver" style="font-size:18px;">v1.3.7</div>
+                  <div class="stat-value mono ltr-val" id="upd-app-ver" style="font-size:18px;">v1.3.9</div>
                   <div class="stat-sub" id="upd-app-sub" data-i18n="upd.app_sub_default">Automatic official GitHub Releases</div>
                   <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">
                     <button class="btn sm primary" id="btn-upd-app" data-i18n="upd.app_btn">Check &amp; Update App</button>

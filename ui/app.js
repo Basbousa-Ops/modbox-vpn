@@ -581,6 +581,30 @@ function renderDashWarpHealth(health) {
     pills.push(`<span class="pill mono ltr-val">${Math.round(pingMs)} ms</span>`);
   }
 
+  // Unified IP Quality & Service Accessibility (merged from ip_quality_check)
+  const ipq = health.ip_quality;
+  if (ipq && ipq.ok !== false) {
+    const lvl = String(ipq.risk_level || "medium").toLowerCase();
+    const riskCls = lvl === "low" ? "ok" : lvl === "high" ? "danger" : "accent";
+    if (ipq.risk_score !== undefined && ipq.risk_score !== null) {
+      pills.push(`<span class="pill ${riskCls} ltr-val">Risk: ${esc(String(ipq.risk_score))}/100 (${esc(lvl.toUpperCase())})</span>`);
+    }
+    const c = ipq.checks || {};
+    const chipCls = (v) => (v === "clean" || v === "accessible" || v === "full" ? "ok" : v === "originals" || v === "captcha" ? "accent" : "danger");
+    if (c.google_captcha) {
+      pills.push(`<span class="pill ${chipCls(c.google_captcha)}">Google Captcha: ${esc(String(c.google_captcha).toUpperCase())}</span>`);
+    }
+    if (c.chatgpt) {
+      pills.push(`<span class="pill ${chipCls(c.chatgpt)}">ChatGPT: ${esc(String(c.chatgpt).toUpperCase())}</span>`);
+    }
+    if (c.netflix) {
+      pills.push(`<span class="pill ${chipCls(c.netflix)}">Netflix: ${esc(String(c.netflix).toUpperCase())}</span>`);
+    }
+    if (c.youtube) {
+      pills.push(`<span class="pill ${chipCls(c.youtube)}">YouTube: ${esc(String(c.youtube).toUpperCase())}</span>`);
+    }
+  }
+
   el.innerHTML = pills.join("");
 }
 
@@ -2828,12 +2852,35 @@ function bindEvents() {
       state.warpHealth = { loading: true, message: t("health.checking") };
       renderDashWarpHealth(state.warpHealth);
       try {
-        const res = await callMod("configs_check_chain_health", []);
+        const tasks = [callMod("configs_check_chain_health", [])];
+        if (isModuleLoaded("ip_quality")) {
+          tasks.push(callMod("ip_quality_check", []));
+        }
+        const settled = await Promise.allSettled(tasks);
+        const res = settled[0].status === "fulfilled" ? settled[0].value : null;
+        const ipq = settled.length > 1 && settled[1].status === "fulfilled" ? settled[1].value : null;
         if (!res || !res.ok) {
+          if (ipq && ipq.ok) {
+            state.warpHealth = {
+              ok: true,
+              is_clean: ipq.risk_level !== "high",
+              exit_ip: ipq.ip || "",
+              country: ipq.country || "",
+              country_code: ipq.country_code || "",
+              asn: `${ipq.asn || ""} ${ipq.org || ""}`.trim(),
+              hosting: ipq.ip_type === "datacenter",
+              ip_quality: ipq,
+            };
+            renderDashWarpHealth(state.warpHealth);
+            return toast(`${t("health.exit_ipv4")}: ${ipq.ip || ""} • Risk ${ipq.risk_score ?? "?"}/100`);
+          }
           const err = (res && (res.error || res.summary)) || t("health.failed");
           state.warpHealth = { ok: false, error: err };
           renderDashWarpHealth(state.warpHealth);
           return toast(err, true);
+        }
+        if (ipq && ipq.ok) {
+          res.ip_quality = ipq;
         }
         state.warpHealth = res;
         renderDashWarpHealth(state.warpHealth);
@@ -3736,67 +3783,14 @@ async function initV138Features() {
 }
 
 function syncQuickControlsFromState() {
-  const e = (state.settings && state.settings.engine) || {};
-  const tunEl = document.getElementById("qc-tun-toggle");
-  if (tunEl) tunEl.checked = e.tun_enabled !== false;
-  const sniffEl = document.getElementById("qc-sniffer-toggle");
-  if (sniffEl) sniffEl.checked = e.protocol_sniffer !== false;
+  // Quick controls live in Settings (Engine & Windows tabs) as of v1.3.9
 }
 
 function bindV138Events() {
   if (_v138Bound) return;
   _v138Bound = true;
 
-  document.getElementById("qc-tun-toggle")?.addEventListener("change", async (ev) => {
-    const enabled = !!ev.target.checked;
-    try {
-      await api().save_engine_settings({ tun_enabled: enabled });
-      if (state.settings && state.settings.engine) state.settings.engine.tun_enabled = enabled;
-      const engTun = document.getElementById("eng-tun-enabled");
-      if (engTun) engTun.checked = enabled;
-      toast(enabled ? "TUN Mode enabled. Reconnect to apply." : "TUN Mode disabled (System Proxy). Reconnect to apply.");
-    } catch (err) {
-      toast(`TUN toggle failed: ${err?.message || err}`, true);
-    }
-  });
-
-  document.getElementById("qc-sniffer-toggle")?.addEventListener("change", async (ev) => {
-    const enabled = !!ev.target.checked;
-    try {
-      await api().save_engine_settings({ protocol_sniffer: enabled });
-      if (state.settings && state.settings.engine) state.settings.engine.protocol_sniffer = enabled;
-      const engSniff = document.getElementById("eng-protocol-sniffer");
-      if (engSniff) engSniff.checked = enabled;
-      toast(enabled ? "Protocol Sniffer enabled." : "Protocol Sniffer disabled.");
-    } catch (err) {
-      toast(`Sniffer toggle failed: ${err?.message || err}`, true);
-    }
-  });
-
-  document.getElementById("btn-dash-ip-quality")?.addEventListener("click", () => runIpQualityCheck());
-  document.getElementById("btn-ipq-close")?.addEventListener("click", () => {
-    document.getElementById("dash-ip-quality-card")?.classList.add("hidden");
-  });
-
-  document.getElementById("btn-qc-open-presets")?.addEventListener("click", () => {
-    if (typeof switchTab === "function") switchTab("tab-split");
-    loadPresetsView(false);
-  });
   document.getElementById("btn-presets-refresh")?.addEventListener("click", () => loadPresetsView(true));
-
-  document.getElementById("qc-wifi-toggle")?.addEventListener("change", async (ev) => {
-    if (!isModuleLoaded("wifi_monitor")) return;
-    const cur = await callMod("wifi_get_config");
-    const res = await callMod("wifi_save_config", [{
-      enabled: !!ev.target.checked,
-      bypass_ssids: (cur && cur.bypass_ssids) || [],
-      auto_reconnect: cur ? cur.auto_reconnect !== false : true,
-    }]);
-    if (res && res.ok !== false) {
-      renderWifiSettings(res);
-      toast(ev.target.checked ? "Wi-Fi Auto-Bypass enabled." : "Wi-Fi Auto-Bypass disabled.");
-    }
-  });
 
   document.getElementById("btn-wifi-add-current")?.addEventListener("click", async () => {
     if (!isModuleLoaded("wifi_monitor")) return;
@@ -3843,66 +3837,6 @@ function bindV138Events() {
 
   document.getElementById("btn-backup-export")?.addEventListener("click", () => doBackupExport());
   document.getElementById("btn-backup-import")?.addEventListener("click", () => doBackupImport());
-  document.getElementById("btn-qc-export")?.addEventListener("click", () => doBackupExport());
-  document.getElementById("btn-qc-import")?.addEventListener("click", () => doBackupImport());
-}
-
-async function runIpQualityCheck() {
-  if (!isModuleLoaded("ip_quality")) {
-    toast("IP Quality module is not loaded.", true);
-    return;
-  }
-  const btn = document.getElementById("btn-dash-ip-quality");
-  const badge = document.getElementById("dash-ip-quality-badge");
-  if (btn) btn.disabled = true;
-  if (badge) badge.textContent = "Checking IP & services...";
-  try {
-    const res = await callMod("ip_quality_check");
-    renderIpQualityReport(res);
-  } catch (err) {
-    toast(`IP Quality check failed: ${err?.message || err}`, true);
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
-function renderIpQualityReport(res) {
-  const card = document.getElementById("dash-ip-quality-card");
-  const badge = document.getElementById("dash-ip-quality-badge");
-  const pill = document.getElementById("ipq-risk-pill");
-  const metaGrid = document.getElementById("ipq-meta-grid");
-  const checksGrid = document.getElementById("ipq-checks-grid");
-  if (!res || res.ok === false) {
-    if (badge) badge.textContent = (res && res.error) || "Check failed";
-    toast((res && res.error) || "IP Quality check failed.", true);
-    return;
-  }
-  if (card) card.classList.remove("hidden");
-  const lvl = (res.risk_level || "medium").toLowerCase();
-  if (badge) badge.textContent = `${res.ip || "?"} • ${res.country_code || "?"} • Risk ${res.risk_score ?? "?"}/100`;
-  if (pill) {
-    pill.textContent = `Risk ${res.risk_score ?? "?"}/100 (${lvl.toUpperCase()})`;
-    pill.className = "pill " + (lvl === "low" ? "green" : lvl === "high" ? "red" : "accent");
-  }
-  if (metaGrid) {
-    metaGrid.innerHTML = [
-      { label: "Exit IP", val: res.ip || "--" },
-      { label: "Location", val: `${res.country || "--"} ${res.country_code ? `(${res.country_code})` : ""}` },
-      { label: "ASN / Org", val: `${res.asn || ""} ${res.org || "--"}`.trim() },
-      { label: "IP Type", val: `${(res.ip_type || "unknown").toUpperCase()} (${res.source || ""})` },
-    ].map((m) => `<div class="ipq-meta-item"><div class="ipq-meta-label">${escapeHtml(m.label)}</div><div class="ipq-meta-val ltr-val">${escapeHtml(m.val)}</div></div>`).join("");
-  }
-  if (checksGrid) {
-    const c = res.checks || {};
-    const badgeClass = (v) => (v === "clean" || v === "accessible" || v === "full" ? "ipq-badge-ok" : v === "originals" || v === "captcha" ? "ipq-badge-warn" : "ipq-badge-bad");
-    const items = [
-      { name: "Google", val: c.google_captcha || "error" },
-      { name: "ChatGPT", val: c.chatgpt || "error" },
-      { name: "Netflix", val: c.netflix || "error" },
-      { name: "YouTube", val: c.youtube || "error" },
-    ];
-    checksGrid.innerHTML = items.map((it) => `<div class="ipq-check-chip"><span>${escapeHtml(it.name)}</span><span class="${badgeClass(it.val)}">${escapeHtml(it.val.toUpperCase())}</span></div>`).join("");
-  }
 }
 
 async function loadPresetsView(forceRefresh) {
@@ -3911,21 +3845,26 @@ async function loadPresetsView(forceRefresh) {
   if (!res || res.ok === false) return;
   const grid = document.getElementById("split-presets-grid");
   const hint = document.getElementById("presets-meta-hint");
-  const dashBadge = document.getElementById("dash-presets-badge");
   const presets = res.presets || [];
   const activeCount = presets.filter((p) => p.active).length;
-  if (hint) hint.textContent = `v${res.version || 1} • ${activeCount}/${presets.length} active`;
-  if (dashBadge) dashBadge.textContent = activeCount > 0 ? `${activeCount} active / ${presets.length} presets` : `${presets.length} presets ready`;
+  if (hint) hint.textContent = presets.length > 0 ? `v${res.version || 1} • ${activeCount}/${presets.length} active` : "0 presets";
   if (!grid) return;
   const isAr = window.I18N && window.I18N.effective === "ar";
+  if (presets.length === 0) {
+    const emptyMsg = isAr
+      ? "لا توجد قوالب خدمات حالياً. أضف القوالب من لوحة التحكم (Hub) ثم اضغط تحديث."
+      : "No service presets yet. Add presets from the Hub and click Refresh.";
+    grid.innerHTML = `<div class="presets-empty">${esc(emptyMsg)}</div>`;
+    return;
+  }
   grid.innerHTML = presets.map((p) => {
     const label = (isAr && p.name_ar) ? p.name_ar : (p.name || p.id);
     const act = (p.default_action || "proxy").toUpperCase();
-    return `<button type="button" class="preset-card ${p.active ? "active" : ""}" data-preset-id="${escapeHtml(p.id)}">
-      <span class="preset-icon">${escapeHtml(p.icon || "⚡")}</span>
+    return `<button type="button" class="preset-card ${p.active ? "active" : ""}" data-preset-id="${esc(p.id)}">
+      <span class="preset-icon">${esc(p.icon || "⚡")}</span>
       <span class="preset-info">
-        <span class="preset-name">${escapeHtml(label)}</span>
-        <span class="preset-meta">${escapeHtml(act)} • ${(p.domains || []).length} domains</span>
+        <span class="preset-name">${esc(label)}</span>
+        <span class="preset-meta">${esc(act)} • ${(p.domains || []).length} domains</span>
       </span>
     </button>`;
   }).join("");

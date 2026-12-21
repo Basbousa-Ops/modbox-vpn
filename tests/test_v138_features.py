@@ -127,7 +127,28 @@ def test_presets_client_toggle_into_split_tunnel(tmp_path: Path):
 
     listing = mod.list_presets()
     assert listing["ok"] is True
-    assert any(p["id"] == "youtube" for p in listing["presets"])
+    assert listing["presets"] == []
+
+    # Simulate a preset added from Hub
+    mod.cache_store.save({
+        "schema_version": 1,
+        "version": 2,
+        "updated_at": "2026-12-21T18:56:00Z",
+        "presets": [{
+            "id": "youtube",
+            "name": "YouTube",
+            "name_ar": "يوتيوب",
+            "icon": "▶️",
+            "category": "streaming",
+            "default_action": "proxy",
+            "windows_processes": [],
+            "android_packages": ["com.google.android.youtube"],
+            "domains": ["youtube.com", "googlevideo.com"],
+            "ip_cidrs": [],
+        }],
+    })
+    listing2 = mod.list_presets()
+    assert any(p["id"] == "youtube" for p in listing2["presets"])
 
     t1 = mod.toggle_preset("youtube", enable=True)
     assert t1["ok"] is True and t1["active"] is True
