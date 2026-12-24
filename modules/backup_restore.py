@@ -64,7 +64,7 @@ class BackupRestoreModule(BaseModule):
     def build_backup_envelope(self) -> dict[str, Any]:
         data_dir = self.ctx.data_dir
         manifest = self.ctx.registry.get_manifest() if self.ctx.registry else {}
-        app_version = str(manifest.get("version") or "1.3.10")
+        app_version = str(manifest.get("version") or "1.3.11")
 
         profiles_doc = _read_json_safe(data_dir / "profiles.json", {})
         profiles = profiles_doc.get("profiles", []) if isinstance(profiles_doc, dict) else []

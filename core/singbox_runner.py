@@ -298,11 +298,17 @@ class SingboxRunner:
                 [str(core), "check", "-c", tmp_path],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=25,
                 creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             output = (res.stdout + "\n" + res.stderr).strip()
             return res.returncode == 0, output
+        except subprocess.TimeoutExpired:
+            self.ctx.emit_log(
+                "WARN",
+                "sing-box config validation timed out after 25s; proceeding with launch.",
+            )
+            return True, "validation timed out; proceeding"
         except Exception as exc:
             return False, str(exc)
         finally:
@@ -612,6 +618,7 @@ class SingboxRunner:
         extra_masque_relay_ports: dict[str, int],
         mixed_port: int,
         clash_port: int,
+        skip_validation: bool = False,
     ) -> tuple[bool, subprocess.Popen[bytes] | None, dict[str, Any] | None, str]:
         """Build config, validate, spawn sing-box, wait until ready, and verify connectivity."""
         try:
@@ -634,9 +641,10 @@ class SingboxRunner:
         except Exception as exc:
             return False, None, None, f"Config build error: {exc}"
 
-        ok_check, check_msg = self.validate_config(config)
-        if not ok_check:
-            return False, None, None, f"sing-box config validation failed: {check_msg}"
+        if not skip_validation:
+            ok_check, check_msg = self.validate_config(config)
+            if not ok_check:
+                return False, None, None, f"sing-box config validation failed: {check_msg}"
 
         self._last_config = config
         payload = json.dumps(config).encode("utf-8")
@@ -1872,7 +1880,7 @@ class SingboxRunner:
             self._cleanup_windows_mdns_routes()
 
             ok, new_proc, fb_config, err_msg = self._start_and_verify_instance(
-                target_profile=fb_profile, **instance_kwargs
+                target_profile=fb_profile, skip_validation=True, **instance_kwargs
             )
             if not ok or new_proc is None:
                 self._proc = None

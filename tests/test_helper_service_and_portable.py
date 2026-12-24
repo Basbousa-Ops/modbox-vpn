@@ -161,7 +161,7 @@ def test_helper_command_allowlist_and_sid_exe_checks(tmp_path: Path, monkeypatch
 
 def test_packaging_and_module_registry_contracts() -> None:
     manifest = json.loads((ROOT / "features.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.3.10"
+    assert manifest["version"] == "1.3.11"
     mods = {m["id"]: m for m in manifest["modules"]}
     expected_c_mods = {
         "ip_quality": ("modules.ip_quality", "IpQualityModule"),
@@ -189,10 +189,10 @@ def test_packaging_and_module_registry_contracts() -> None:
         assert f'"{mpath}"' in spec_txt
 
     iss_txt = (ROOT / "installer" / "modbox_setup.iss").read_text(encoding="utf-8")
-    assert '#define MyAppVersion "1.3.10"' in iss_txt
+    assert '#define MyAppVersion "1.3.11"' in iss_txt
     assert "ModBoxVPNHelper" in iss_txt
     assert "sing-box.sha256" in iss_txt
 
     ver_txt = (ROOT / "installer" / "version_info.txt").read_text(encoding="utf-8")
-    assert "1.3.10.0" in ver_txt
-    assert "u'1.3.10'" in ver_txt
+    assert "1.3.11.0" in ver_txt
+    assert "u'1.3.11'" in ver_txt

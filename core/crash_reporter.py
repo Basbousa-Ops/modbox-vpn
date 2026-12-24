@@ -93,7 +93,7 @@ class CrashReporter:
     def __init__(
         self,
         data_dir: Path,
-        app_version: str = "1.3.10",
+        app_version: str = "1.3.11",
         recent_logs_provider: Callable[[], Iterable[str]] | None = None,
         http_post: Callable[[str, str, bytes], int] | None = None,
         ingest_url: str | None = None,
@@ -402,7 +402,7 @@ _singleton_lock = threading.Lock()
 
 def init_crash_reporter(
     data_dir: Path,
-    app_version: str = "1.3.10",
+    app_version: str = "1.3.11",
     recent_logs_provider: Callable[[], Iterable[str]] | None = None,
     install_hooks: bool = True,
     flush_async: bool = True,
