@@ -255,7 +255,7 @@ jobs:
           echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > modbox-release.jks
           INGEST_URL="${MODBOX_LOG_INGEST_URL:-https://elhadary.cfd/modbox-logs/api/v1/logs}"
           cat > keystore.properties <<EOF
-          storeFile=modbox-release.jks
+          storeFile=${PWD}/modbox-release.jks
           storePassword=${ANDROID_KEYSTORE_PASSWORD}
           keyAlias=${ANDROID_KEY_ALIAS}
           keyPassword=${ANDROID_KEY_PASSWORD}
