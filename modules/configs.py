@@ -14,6 +14,7 @@ import base64
 import concurrent.futures
 import ipaddress
 import json
+import math
 import re
 import socket
 import time
@@ -481,6 +482,105 @@ def _describe_ssh_security_network(ob: dict[str, Any]) -> tuple[str, str]:
     return ("ssh-key" if ob.get("private_key") else "ssh"), "tcp"
 
 
+def _split_ssh_host_port(spec: str) -> tuple[str, int | None]:
+    raw = (spec or "").strip()
+    if not raw:
+        return "", None
+    if raw.startswith("["):
+        m = re.match(r"^\[([^\]]+)\](?::(\d+))?$", raw)
+        if m:
+            h = m.group(1).strip()
+            p = int(m.group(2)) if m.group(2) else None
+            if p is not None and not (1 <= p <= 65535):
+                p = None
+            return h, p
+        return raw.strip("[]"), None
+    if raw.count(":") == 1:
+        h_part, p_part = raw.rsplit(":", 1)
+        if p_part.isdigit():
+            p = int(p_part)
+            if 1 <= p <= 65535:
+                return h_part.strip(), p
+            return h_part.strip(), None
+    return raw, None
+
+
+def _parse_ssh_host_entries(
+    raw_hosts: str,
+    raw_sni: str,
+    *,
+    include_sni: bool = True,
+) -> list[dict[str, Any]]:
+    segments = [seg.strip() for seg in (raw_hosts or "").split(",") if seg.strip()]
+    entries: list[dict[str, Any]] = []
+    for seg in segments:
+        h, p = _split_ssh_host_port(seg)
+        if h:
+            entry: dict[str, Any] = {"host": h, "sni": ""}
+            if p is not None:
+                entry["port"] = p
+            entries.append(entry)
+
+    if include_sni and entries:
+        sni_text = str(raw_sni or "")
+        if sni_text.strip():
+            snis = [s.strip() for s in sni_text.split(",")]
+            if len(snis) == 1:
+                for e in entries:
+                    e["sni"] = snis[0]
+            else:
+                for i, e in enumerate(entries):
+                    e["sni"] = snis[i] if i < len(snis) else ""
+    return entries
+
+
+def _parse_daily_mb(raw_val: Any) -> float:
+    if raw_val in (None, ""):
+        return 0.0
+    try:
+        v = float(raw_val)
+        if not math.isfinite(v) or v <= 0.0:
+            return 0.0
+        return v
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _apply_ssh_proxy_hosts_and_quota(
+    proxy_cfg: dict[str, Any],
+    entries: list[dict[str, Any]],
+    p_port: int,
+    *,
+    include_sni: bool,
+    host_daily_mb: float,
+    strict_quota: bool,
+    strict_explicit: bool,
+) -> None:
+    proxy_cfg["host"] = entries[0]["host"]
+    proxy_cfg["port"] = p_port
+    if include_sni:
+        primary_sni = next((e["sni"] for e in entries if e["sni"]), "")
+        if primary_sni:
+            proxy_cfg["sni"] = primary_sni
+        else:
+            proxy_cfg.pop("sni", None)
+
+    hosts_list: list[dict[str, Any]] = []
+    for e in entries:
+        item: dict[str, Any] = {"host": e["host"], "sni": e["sni"] if include_sni else ""}
+        if e.get("port") is not None and int(e["port"]) != p_port:
+            item["port"] = int(e["port"])
+        hosts_list.append(item)
+
+    if len(hosts_list) > 1 or host_daily_mb > 0.0 or any("port" in item for item in hosts_list):
+        proxy_cfg["hosts"] = hosts_list
+    if host_daily_mb > 0.0:
+        proxy_cfg["host_daily_mb"] = host_daily_mb
+        proxy_cfg["strict_daily_quota"] = strict_quota
+    elif strict_explicit:
+        proxy_cfg["strict_daily_quota"] = strict_quota
+
+
 def parse_ssh_uri(uri: str) -> dict[str, Any]:
     parsed = urllib.parse.urlparse(uri.strip())
     if parsed.scheme.lower() != "ssh":
@@ -524,8 +624,11 @@ def parse_ssh_uri(uri: str) -> dict[str, Any]:
     proxy_url = (params.get("proxy") or "").strip()
     proxy_mode = (params.get("proxyMode") or params.get("proxy_mode") or "").strip().lower()
     payload_str = params.get("payload") or ""
+    raw_proxy_host_param = (params.get("proxyHost") or params.get("proxy_host") or "").strip()
 
-    if proxy_url and "://" in proxy_url:
+    if proxy_mode == "none":
+        pass
+    elif proxy_url and "://" in proxy_url:
         pu = urllib.parse.urlparse(proxy_url)
         pscheme = (pu.scheme or "").lower()
         p_host = pu.hostname or ""
@@ -565,16 +668,43 @@ def parse_ssh_uri(uri: str) -> dict[str, Any]:
                 if pu.password:
                     proxy_cfg["password"] = urllib.parse.unquote(pu.password)
                 outbound["_proxy"] = proxy_cfg
-    elif proxy_mode in ("http", "socks", "payload") or payload_str or _bool_param(params.get("tls")):
+    elif (
+        proxy_mode in ("http", "socks", "payload")
+        or (not proxy_mode and (payload_str or _bool_param(params.get("tls")) or raw_proxy_host_param))
+    ):
         if not proxy_mode:
             proxy_mode = "payload"
-        p_host = (params.get("proxyHost") or params.get("proxy_host") or host).strip()
+        raw_proxy_host = raw_proxy_host_param or host
+        raw_sni = (params.get("sni") or "").strip()
+        include_sni = proxy_mode in ("http", "payload")
+        entries = _parse_ssh_host_entries(raw_proxy_host, raw_sni, include_sni=include_sni)
+        if not entries:
+            entries = [{"host": host, "sni": raw_sni if include_sni else ""}]
+
         use_tls = _bool_param(params.get("tls") or params.get("ssl"))
         default_pport = 1080 if proxy_mode == "socks" else (443 if use_tls else 8080)
-        p_port = int(params.get("proxyPort") or params.get("proxy_port") or default_pport)
+        raw_pport = (params.get("proxyPort") or params.get("proxy_port") or "").strip()
+        if raw_pport and raw_pport.isdigit() and 1 <= int(raw_pport) <= 65535:
+            p_port = int(raw_pport)
+        else:
+            p_port = int(entries[0].get("port") or default_pport)
+
+        raw_mb = params.get("hostDailyMb") if params.get("hostDailyMb") is not None else params.get("host_daily_mb")
+        host_daily_mb = _parse_daily_mb(raw_mb)
+        raw_strict = next(
+            (
+                params.get(k)
+                for k in ("strictQuota", "strict_quota", "strict_daily_quota")
+                if params.get(k) is not None and str(params.get(k)).strip() != ""
+            ),
+            None,
+        )
+        strict_explicit = raw_strict is not None
+        strict_quota = _bool_param(str(raw_strict)) if strict_explicit else bool(host_daily_mb > 0.0)
+
         proxy_cfg = {
             "mode": proxy_mode,
-            "host": p_host,
+            "host": entries[0]["host"],
             "port": p_port,
         }
         if params.get("proxyUser") or params.get("proxy_user"):
@@ -586,8 +716,6 @@ def parse_ssh_uri(uri: str) -> dict[str, Any]:
         if proxy_mode in ("http", "payload"):
             if use_tls:
                 proxy_cfg["tls"] = True
-            if params.get("sni"):
-                proxy_cfg["sni"] = params["sni"].strip()
             if params.get("fp") or params.get("fingerprint"):
                 proxy_cfg["fingerprint"] = (params.get("fp") or params.get("fingerprint") or "").strip()
             if _bool_param(params.get("allowInsecure") or params.get("insecure")):
@@ -598,6 +726,16 @@ def parse_ssh_uri(uri: str) -> dict[str, Any]:
                 proxy_cfg["path"] = params["path"].strip()
         if proxy_mode == "payload" and payload_str:
             proxy_cfg["payload"] = payload_str
+
+        _apply_ssh_proxy_hosts_and_quota(
+            proxy_cfg,
+            entries,
+            p_port,
+            include_sni=include_sni,
+            host_daily_mb=host_daily_mb,
+            strict_quota=strict_quota,
+            strict_explicit=strict_explicit,
+        )
         outbound["_proxy"] = proxy_cfg
 
     sec, net = _describe_ssh_security_network(outbound)
@@ -611,6 +749,150 @@ def parse_ssh_uri(uri: str) -> dict[str, Any]:
         "raw_uri": uri.strip(),
         "outbound": outbound,
     }
+
+
+def export_profile_uri(profile: dict[str, Any]) -> str:
+    """Export a saved profile back to a share URI (supporting multi-host SSH rotation round-trip)."""
+    if not isinstance(profile, dict):
+        return ""
+    outbound = profile.get("outbound") or {}
+    if not isinstance(outbound, dict):
+        outbound = {}
+    proto = str(profile.get("protocol") or outbound.get("type") or "").strip().lower()
+    if proto != "ssh":
+        return str(profile.get("raw_uri") or "").strip()
+
+    server = str(outbound.get("server") or profile.get("server") or "").strip()
+    if not server:
+        return str(profile.get("raw_uri") or "").strip()
+    port = int(outbound.get("server_port") or profile.get("port") or 22)
+    user = str(outbound.get("user") or "").strip()
+    password = str(outbound.get("password") or "")
+
+    host_part = f"[{server}]" if (":" in server and not server.startswith("[")) else server
+    if user and password:
+        auth_part = f"{urllib.parse.quote(user, safe='')}:{urllib.parse.quote(password, safe='')}@"
+    elif user:
+        auth_part = f"{urllib.parse.quote(user, safe='')}@"
+    else:
+        auth_part = ""
+
+    params: list[tuple[str, str]] = []
+    proxy = outbound.get("_proxy")
+    if isinstance(proxy, dict):
+        p_mode = str(proxy.get("mode") or "none").strip().lower()
+        if p_mode != "none":
+            use_tls = bool(proxy.get("tls", False))
+            default_pport = 1080 if p_mode == "socks" else (443 if use_tls else 8080)
+            p_port = int(proxy.get("port") or default_pport)
+            params.append(("proxyMode", p_mode))
+            params.append(("proxyPort", str(p_port)))
+
+            raw_hosts = proxy.get("hosts")
+            norm_entries: list[tuple[str, str, int | None]] = []
+            if isinstance(raw_hosts, list) and raw_hosts:
+                for item in raw_hosts:
+                    if isinstance(item, dict):
+                        eh = str(item.get("host") or "").strip()
+                        es = str(item.get("sni") or "").strip()
+                        ep_raw = item.get("port")
+                        ep = int(ep_raw) if ep_raw not in (None, "", 0) else None
+                    elif isinstance(item, str):
+                        eh, ep = _split_ssh_host_port(item)
+                        es = ""
+                    else:
+                        continue
+                    if eh:
+                        norm_entries.append((eh, es, ep))
+            if not norm_entries:
+                fallback_h = str(proxy.get("host") or server).strip()
+                fallback_s = str(proxy.get("sni") or "").strip()
+                if fallback_h:
+                    norm_entries.append((fallback_h, fallback_s, None))
+
+            host_tokens: list[str] = []
+            all_snis: list[str] = []
+            for eh, es, ep in norm_entries:
+                h_fmt = f"[{eh}]" if (":" in eh and not eh.startswith("[")) else eh
+                if ep is not None and ep != p_port:
+                    host_tokens.append(f"{h_fmt}:{ep}")
+                else:
+                    host_tokens.append(h_fmt)
+                all_snis.append(es)
+            if host_tokens:
+                params.append(("proxyHost", ",".join(host_tokens)))
+
+            if any(s != "" for s in all_snis):
+                if len(set(all_snis)) == 1 and all_snis[0] != "":
+                    params.append(("sni", all_snis[0]))
+                else:
+                    params.append(("sni", ",".join(all_snis)))
+
+            if use_tls:
+                params.append(("tls", "1"))
+            if "allow_insecure" in proxy:
+                if proxy.get("allow_insecure"):
+                    params.append(("allowInsecure", "1"))
+                elif use_tls:
+                    params.append(("allowInsecure", "0"))
+
+            daily_mb = _parse_daily_mb(proxy.get("host_daily_mb"))
+            if daily_mb > 0.0:
+                mb_str = str(int(daily_mb)) if daily_mb.is_integer() else f"{daily_mb:g}"
+                params.append(("hostDailyMb", mb_str))
+                strict_q = bool(proxy.get("strict_daily_quota", True))
+                params.append(("strictQuota", "1" if strict_q else "0"))
+            elif "strict_daily_quota" in proxy:
+                params.append(("strictQuota", "1" if proxy.get("strict_daily_quota") else "0"))
+
+            payload_val = str(proxy.get("payload") or "")
+            if payload_val:
+                params.append(("payload", payload_val))
+
+            hdrs = proxy.get("headers")
+            if isinstance(hdrs, dict):
+                host_hdr = next(
+                    (
+                        str(v).strip()
+                        for k, v in hdrs.items()
+                        if str(k).strip().lower() == "host" and str(v).strip()
+                    ),
+                    "",
+                )
+                if host_hdr:
+                    params.append(("host", host_hdr))
+
+            if proxy.get("username"):
+                params.append(("proxyUser", str(proxy["username"])))
+            if proxy.get("password"):
+                params.append(("proxyPass", str(proxy["password"])))
+            if proxy.get("path"):
+                params.append(("path", str(proxy["path"])))
+            if proxy.get("fingerprint"):
+                params.append(("fp", str(proxy["fingerprint"])))
+            if p_mode == "socks" and proxy.get("version"):
+                params.append(("socksVersion", str(proxy["version"])))
+
+    if outbound.get("private_key"):
+        params.append(("privateKey", str(outbound["private_key"])))
+    if outbound.get("private_key_passphrase"):
+        params.append(("passphrase", str(outbound["private_key_passphrase"])))
+    if outbound.get("host_key"):
+        hk = outbound["host_key"]
+        hk_str = "\n".join(str(x) for x in hk) if isinstance(hk, list) else str(hk)
+        if hk_str.strip():
+            params.append(("hostKey", hk_str))
+    if outbound.get("client_version"):
+        params.append(("clientVersion", str(outbound["client_version"])))
+
+    query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+    base = f"ssh://{auth_part}{host_part}:{port}"
+    if query:
+        base += f"?{query}"
+    prof_name = str(profile.get("name") or "").strip()
+    if prof_name:
+        base += f"#{urllib.parse.quote(prof_name, safe='')}"
+    return base
 
 
 def parse_share_uri(uri: str) -> dict[str, Any]:
@@ -1321,17 +1603,36 @@ class ConfigsModule(BaseModule):
 
             p_mode = (payload.get("ssh_proxy_mode") or "none").strip().lower()
             if p_mode in ("http", "socks", "payload"):
-                p_host = (payload.get("ssh_proxy_host") or "").strip()
-                if not p_host:
+                raw_p_host = (payload.get("ssh_proxy_host") or "").strip()
+                if not raw_p_host:
                     raise ValueError("SSH proxy / tunnel host is required when Proxy Mode is enabled.")
                 p_use_tls = bool(payload.get("ssh_proxy_tls", False))
+                include_sni = p_mode == "payload" or p_use_tls
+                raw_p_sni = str(payload.get("ssh_proxy_sni") or "").strip()
+                entries = _parse_ssh_host_entries(raw_p_host, raw_p_sni, include_sni=include_sni)
+                if not entries:
+                    raise ValueError("SSH proxy / tunnel host is required when Proxy Mode is enabled.")
                 default_pport = 1080 if p_mode == "socks" else (443 if p_use_tls else 8080)
-                p_port = int(payload.get("ssh_proxy_port") or default_pport)
+                raw_p_port = payload.get("ssh_proxy_port")
+                if raw_p_port not in (None, "", 0):
+                    p_port = int(raw_p_port)
+                else:
+                    p_port = int(entries[0].get("port") or default_pport)
                 if p_port < 1 or p_port > 65535:
                     raise ValueError("SSH proxy port must be between 1 and 65535.")
+
+                host_daily_mb = _parse_daily_mb(payload.get("ssh_proxy_daily_mb"))
+                if "ssh_proxy_strict_quota" in payload and payload.get("ssh_proxy_strict_quota") is not None:
+                    raw_sq = payload.get("ssh_proxy_strict_quota")
+                    strict_quota = _bool_param(raw_sq) if isinstance(raw_sq, str) else bool(raw_sq)
+                    strict_explicit = True
+                else:
+                    strict_quota = bool(host_daily_mb > 0.0)
+                    strict_explicit = False
+
                 p_cfg: dict[str, Any] = {
                     "mode": p_mode,
-                    "host": p_host,
+                    "host": entries[0]["host"],
                     "port": p_port,
                 }
                 if p_mode == "socks":
@@ -1352,9 +1653,6 @@ class ConfigsModule(BaseModule):
                         p_cfg["headers"] = p_hdrs
                 if p_mode in ("http", "payload") and p_use_tls:
                     p_cfg["tls"] = True
-                    p_sni = (payload.get("ssh_proxy_sni") or "").strip()
-                    if p_sni:
-                        p_cfg["sni"] = p_sni
                     p_fp = (payload.get("ssh_proxy_fingerprint") or "").strip()
                     if p_fp:
                         p_cfg["fingerprint"] = p_fp
@@ -1362,6 +1660,16 @@ class ConfigsModule(BaseModule):
                         p_cfg["allow_insecure"] = bool(payload.get("ssh_proxy_allow_insecure"))
                 if p_mode == "payload":
                     p_cfg["payload"] = str(payload.get("ssh_proxy_payload") or "")
+
+                _apply_ssh_proxy_hosts_and_quota(
+                    p_cfg,
+                    entries,
+                    p_port,
+                    include_sni=include_sni,
+                    host_daily_mb=host_daily_mb,
+                    strict_quota=strict_quota,
+                    strict_explicit=strict_explicit,
+                )
                 outbound["_proxy"] = p_cfg
 
             security, network = _describe_ssh_security_network(outbound)
@@ -2101,6 +2409,20 @@ class ConfigsModule(BaseModule):
         self.store.save(data)
         return {"ok": True, "results": results, "data": self.list_profiles()}
 
+    def export_profile_uri(self, profile_id: str | None = None) -> dict[str, Any]:
+        prof = self.get_profile(profile_id)
+        if not prof:
+            return {"ok": False, "error": "Profile not found."}
+        uri = export_profile_uri(prof)
+        if not uri:
+            return {"ok": False, "error": "No share URI available for this profile."}
+        return {
+            "ok": True,
+            "uri": uri,
+            "id": prof.get("id"),
+            "name": prof.get("name"),
+        }
+
     def get_api(self) -> dict[str, Any]:
         return {
             "configs_list": self.list_profiles,
@@ -2108,6 +2430,7 @@ class ConfigsModule(BaseModule):
             "configs_import_text": self.import_text,
             "configs_import_wg_conf": self.import_wireguard_conf,
             "configs_save_manual": self.save_manual_profile,
+            "configs_export_uri": self.export_profile_uri,
             "configs_generate_warp": self.generate_warp_profile,
             "configs_generate_masque": self.generate_masque_profile,
             "configs_optimize_warp": self.optimize_warp_profile,

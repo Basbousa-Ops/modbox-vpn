@@ -1,6 +1,6 @@
 ; ModBox VPN Windows Installer (Inno Setup 6)
 #define MyAppName "ModBox VPN"
-#define MyAppVersion "1.3.13"
+#define MyAppVersion "1.3.14"
 #define MyAppPublisher "ModBox"
 #define MyAppExeName "ModBoxVPN.exe"
 #define MyAppMutex "Local\ModBoxVPN_SingleInstance_v1"

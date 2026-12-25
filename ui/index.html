@@ -14,7 +14,7 @@
         <div class="brand-logo">M</div>
         <div class="brand-meta">
           <div class="brand-title" id="app-name">ModBox VPN</div>
-          <div class="brand-sub ltr-val" id="core-ver">v1.3.13</div>
+          <div class="brand-sub ltr-val" id="core-ver">v1.3.14</div>
         </div>
       </div>
 
@@ -853,7 +853,7 @@
               <div class="about-grid">
                 <div class="stat-card">
                   <div class="stat-label" data-i18n="settings.about.version">App Version</div>
-                  <div class="stat-value mono ltr-val" id="about-app-ver" style="font-size:15px;">v1.3.13</div>
+                  <div class="stat-value mono ltr-val" id="about-app-ver" style="font-size:15px;">v1.3.14</div>
                 </div>
                 <div class="stat-card">
                   <div class="stat-label" data-i18n="settings.about.core">Core Engine</div>
@@ -1074,7 +1074,7 @@
               <div class="grid-2" style="margin-bottom:16px;">
                 <div class="stat-card" style="border-color:rgba(229,184,75,0.4);">
                   <div class="stat-label" data-i18n="upd.app_title">ModBox VPN App (GitHub Releases)</div>
-                  <div class="stat-value mono ltr-val" id="upd-app-ver" style="font-size:18px;">v1.3.13</div>
+                  <div class="stat-value mono ltr-val" id="upd-app-ver" style="font-size:18px;">v1.3.14</div>
                   <div class="stat-sub" id="upd-app-sub" data-i18n="upd.app_sub_default">Automatic official GitHub Releases</div>
                   <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">
                     <button class="btn sm primary" id="btn-upd-app" data-i18n="upd.app_btn">Check &amp; Update App</button>
@@ -1410,7 +1410,7 @@
                   <option value="payload">Custom HTTP Payload / WS / SSL+SNI</option>
                 </select>
               </div>
-              <div class="field hidden" id="ms-wrap-ssh-proxy-host"><label>Proxy / CDN / SNI Host</label><input type="text" id="ms-ssh-proxy-host" dir="ltr" placeholder="proxy.example.com" /></div>
+              <div class="field hidden" id="ms-wrap-ssh-proxy-host"><label>Proxy / CDN / Rotation Host(s)</label><input type="text" id="ms-ssh-proxy-host" dir="ltr" placeholder="www.speedtest.net,www.nagwa.com" /></div>
               <div class="field hidden" id="ms-wrap-ssh-proxy-port" style="flex:0 0 110px; min-width:90px; max-width:110px;"><label>Proxy Port</label><input type="number" id="ms-ssh-proxy-port" min="1" max="65535" value="8080" /></div>
               <div class="field hidden" id="ms-wrap-ssh-socks-ver" style="max-width:120px;">
                 <label>SOCKS Ver</label>
@@ -1439,7 +1439,7 @@
                 <label class="check-item"><input type="checkbox" id="ms-ssh-proxy-insecure" /> Allow Insecure TLS (Spoofed SNI / Self-Signed)</label>
               </div>
               <div class="form-row hidden" id="ms-row-ssh-proxy-tls-fields">
-                <div class="field"><label>TLS SNI</label><input type="text" id="ms-ssh-proxy-sni" dir="ltr" placeholder="ea.com" /></div>
+                <div class="field" id="ms-wrap-ssh-proxy-sni"><label>SNI / Payload Host(s) (comma-separated)</label><input type="text" id="ms-ssh-proxy-sni" dir="ltr" placeholder="www.speedtest.net.elhadary.cfd,www.nagwa.com.elhadary.cfd" /></div>
                 <div class="field" id="ms-wrap-ssh-proxy-fp">
                   <label>uTLS Fingerprint (HTTP Proxy)</label>
                   <select id="ms-ssh-proxy-fp">
@@ -1453,6 +1453,16 @@
                     <option value="random">random</option>
                   </select>
                 </div>
+              </div>
+            </div>
+
+            <div class="form-row hidden" id="ms-row-ssh-proxy-quota">
+              <div class="field" style="max-width:240px;">
+                <label>Daily Quota per Host (MB, 0 = unlimited)</label>
+                <input type="number" id="ms-ssh-proxy-daily-mb" min="0" step="any" value="0" placeholder="0 (e.g. 92)" />
+              </div>
+              <div class="check-row" style="padding-bottom:6px;">
+                <label class="check-item"><input type="checkbox" id="ms-ssh-proxy-strict-quota" /> Strict Daily Quota (Protect Main Bundle)</label>
               </div>
             </div>
 

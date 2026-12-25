@@ -618,7 +618,7 @@ def test_stale_dynamic_usque_and_singbox_override_and_cleanup(tmp_path: Path, mo
 def test_usque_version_scoping_and_core_summary_reconciliation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import modules.updater as upd
 
-    mod, ctx = _make_updater(tmp_path, app_version="1.3.13")
+    mod, ctx = _make_updater(tmp_path, app_version="1.3.14")
     (ctx.base_dir / "bin").mkdir(parents=True)
     bun_uq = ctx.base_dir / "bin" / "usque.exe"
     bun_uq.write_bytes(b"MZ" + b"\x00" * 64)
@@ -660,7 +660,7 @@ def test_usque_version_scoping_and_core_summary_reconciliation(tmp_path: Path, m
 def test_update_usque_atomic_swap_and_verification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import modules.updater as upd
 
-    mod, ctx = _make_updater(tmp_path, app_version="1.3.13")
+    mod, ctx = _make_updater(tmp_path, app_version="1.3.14")
     new_payload = b"MZ" + b"\x00" * 70_000
     zip_bytes = _make_release_zip({"usque.exe": new_payload})
 

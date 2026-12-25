@@ -3,7 +3,7 @@
 "use strict";
 
 const MAX_LOG_LINES = 600;
-const APP_VERSION = "1.3.13";
+const APP_VERSION = "1.3.14";
 
 const t = (key, fallback) => (window.I18N ? window.I18N.t(key, fallback) : (fallback || key));
 
@@ -921,6 +921,7 @@ function renderConfigsView() {
             <td>${pingTxt}</td>
             <td class="text-end" style="white-space:nowrap;" onclick="event.stopPropagation()">
               <button class="btn sm" onclick="pingProfile('${esc(p.id)}')">${esc(t("servers.ping"))}</button>
+              <button class="btn sm" onclick="copyProfileUri('${esc(p.id)}')">${esc(t("servers.copy_uri", "Copy URI"))}</button>
               <button class="btn sm" onclick="editProfile('${esc(p.id)}')">${esc(t("servers.edit"))}</button>
               <button class="btn sm danger" onclick="deleteProfile('${esc(p.id)}')">${esc(t("servers.del"))}</button>
             </td>
@@ -949,6 +950,42 @@ window.pingProfile = async (id) => {
   toast(t("toast.pinging"));
   await callMod("configs_ping", [id]);
   await refreshConfigs();
+};
+window.copyProfileUri = async (id) => {
+  const p = (state.profilesData.profiles || []).find((x) => x.id === id);
+  let uri = "";
+  const res = await callMod("configs_export_uri", [id]);
+  if (res && res.ok && res.uri) {
+    uri = String(res.uri);
+  } else if (p && p.raw_uri) {
+    uri = String(p.raw_uri);
+  }
+  if (!uri) {
+    toast((res && res.error) || t("toast.copy_uri_unavailable", "No share URI available for this profile."), true);
+    return;
+  }
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(uri);
+      toast(t("toast.uri_copied", "Share URI copied to clipboard"));
+      return;
+    }
+  } catch (_) {}
+  const ta = document.createElement("textarea");
+  ta.value = uri;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    const ok = document.execCommand("copy");
+    if (ok) toast(t("toast.uri_copied", "Share URI copied to clipboard"));
+    else toast(t("toast.copy_failed", "Failed to copy URI"), true);
+  } catch (_err) {
+    toast(t("toast.copy_failed", "Failed to copy URI"), true);
+  } finally {
+    ta.remove();
+  }
 };
 window.deleteProfile = async (id) => {
   await callMod("configs_delete", [id]);
@@ -1048,6 +1085,9 @@ function resetServerForm() {
   document.getElementById("ms-ssh-proxy-insecure").checked = true;
   document.getElementById("ms-ssh-proxy-sni").value = "";
   document.getElementById("ms-ssh-proxy-fp").value = "edge";
+  document.getElementById("ms-ssh-proxy-daily-mb").value = "0";
+  document.getElementById("ms-ssh-proxy-strict-quota").checked = false;
+  state.sshDailyMbPrev = 0;
   document.getElementById("ms-ssh-payload").value = "";
   document.getElementById("ms-network").value = "tcp";
   document.getElementById("ms-tr-host").value = "";
@@ -1130,8 +1170,9 @@ function syncServerEditorVisibility() {
   toggle("ms-wrap-ssh-proxy-path", sshProxyActive && sshProxyMode === "http");
   toggle("ms-wrap-ssh-proxy-headers", sshProxyActive && sshProxyMode === "http");
   toggle("ms-row-ssh-proxy-tls", sshProxyActive && (sshProxyMode === "http" || sshProxyMode === "payload"));
-  toggle("ms-row-ssh-proxy-tls-fields", sshProxyActive && (sshProxyMode === "http" || sshProxyMode === "payload") && sshProxyTls);
+  toggle("ms-row-ssh-proxy-tls-fields", sshProxyActive && (sshProxyMode === "payload" || (sshProxyMode === "http" && sshProxyTls)));
   toggle("ms-wrap-ssh-proxy-fp", sshProxyActive && sshProxyMode === "http" && sshProxyTls);
+  toggle("ms-row-ssh-proxy-quota", sshProxyActive);
   toggle("ms-row-ssh-payload", sshProxyActive && sshProxyMode === "payload");
 
   const hasTransport = proto === "vless" || proto === "vmess" || proto === "trojan";
@@ -1244,8 +1285,44 @@ function populateServerFormFromOutbound(name, ob) {
     const px = (o._proxy && typeof o._proxy === "object") ? o._proxy : {};
     const pMode = String(px.mode || "none").toLowerCase();
     setSelectOrAddOption("ms-ssh-proxy-mode", pMode);
-    document.getElementById("ms-ssh-proxy-host").value = px.host || "";
-    document.getElementById("ms-ssh-proxy-port").value = px.port || (pMode === "socks" ? 1080 : (px.tls ? 443 : 8080));
+    const defaultProxyPort = Number(px.port || (pMode === "socks" ? 1080 : (px.tls ? 443 : 8080)));
+    let hostsStr = String(px.host || "").trim();
+    let sniStr = String(px.sni || "").trim();
+    if (Array.isArray(px.hosts) && px.hosts.length > 0) {
+      const hostParts = [];
+      const sniParts = [];
+      for (const item of px.hosts) {
+        if (typeof item === "string") {
+          const h = item.trim();
+          if (h) {
+            hostParts.push(h);
+            sniParts.push("");
+          }
+        } else if (item && typeof item === "object") {
+          const h = String(item.host || "").trim();
+          if (!h) continue;
+          const ep = item.port != null ? Number(item.port) : null;
+          if (Number.isInteger(ep) && ep >= 1 && ep <= 65535 && ep !== defaultProxyPort) {
+            hostParts.push(h.includes(":") && !h.startsWith("[") ? `[${h}]:${ep}` : `${h}:${ep}`);
+          } else {
+            hostParts.push(h);
+          }
+          sniParts.push(String(item.sni || "").trim());
+        }
+      }
+      if (hostParts.length > 0) {
+        hostsStr = hostParts.join(",");
+        if (sniParts.every((s) => !s)) {
+          sniStr = "";
+        } else if (new Set(sniParts).size === 1 && sniParts[0] !== "") {
+          sniStr = sniParts[0];
+        } else {
+          sniStr = sniParts.join(",");
+        }
+      }
+    }
+    document.getElementById("ms-ssh-proxy-host").value = hostsStr;
+    document.getElementById("ms-ssh-proxy-port").value = defaultProxyPort;
     setSelectOrAddOption("ms-ssh-proxy-socks-ver", String(px.version || "5"));
     document.getElementById("ms-ssh-proxy-user").value = px.username || "";
     document.getElementById("ms-ssh-proxy-pass").value = px.password || "";
@@ -1256,8 +1333,14 @@ function populateServerFormFromOutbound(name, ob) {
     document.getElementById("ms-ssh-proxy-headers").value = pHdrs;
     document.getElementById("ms-ssh-proxy-tls").checked = !!px.tls;
     document.getElementById("ms-ssh-proxy-insecure").checked = px.allow_insecure !== false;
-    document.getElementById("ms-ssh-proxy-sni").value = px.sni || "";
+    document.getElementById("ms-ssh-proxy-sni").value = sniStr;
     setSelectOrAddOption("ms-ssh-proxy-fp", px.fingerprint || "edge");
+    const rawDailyMb = Number(px.host_daily_mb || 0);
+    const dailyMb = Number.isFinite(rawDailyMb) && rawDailyMb > 0 ? rawDailyMb : 0;
+    document.getElementById("ms-ssh-proxy-daily-mb").value = dailyMb > 0 ? String(dailyMb) : "0";
+    document.getElementById("ms-ssh-proxy-strict-quota").checked =
+      px.strict_daily_quota !== undefined ? !!px.strict_daily_quota : dailyMb > 0;
+    state.sshDailyMbPrev = dailyMb;
     document.getElementById("ms-ssh-payload").value = px.payload || "";
   }
 
@@ -1380,6 +1463,11 @@ function collectServerFormPayload(id) {
     ssh_proxy_allow_insecure: document.getElementById("ms-ssh-proxy-insecure").checked,
     ssh_proxy_sni: document.getElementById("ms-ssh-proxy-sni").value,
     ssh_proxy_fingerprint: document.getElementById("ms-ssh-proxy-fp").value,
+    ssh_proxy_daily_mb: (() => {
+      const n = Number(document.getElementById("ms-ssh-proxy-daily-mb").value || 0);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    })(),
+    ssh_proxy_strict_quota: document.getElementById("ms-ssh-proxy-strict-quota").checked,
     ssh_proxy_payload: document.getElementById("ms-ssh-payload").value,
     network: document.getElementById("ms-network").value,
     ws_host: document.getElementById("ms-tr-host").value,
@@ -1435,7 +1523,8 @@ function validateServerFormPayload(p) {
     if (!String(p.ssh_user || "").trim()) return "SSH username is required.";
     if (!p.ssh_password && !String(p.ssh_private_key || "").trim()) return "SSH password or private key is required.";
     if (p.ssh_proxy_mode && p.ssh_proxy_mode !== "none") {
-      if (!String(p.ssh_proxy_host || "").trim()) return "SSH proxy / tunnel host is required when Proxy Mode is enabled.";
+      const hasAnyProxyHost = String(p.ssh_proxy_host || "").split(",").some((s) => s.trim().length > 0);
+      if (!hasAnyProxyHost) return "SSH proxy / tunnel host is required when Proxy Mode is enabled.";
       if (!Number.isInteger(p.ssh_proxy_port) || p.ssh_proxy_port < 1 || p.ssh_proxy_port > 65535) {
         return "SSH proxy port must be between 1 and 65535.";
       }
@@ -1537,9 +1626,54 @@ function buildOutboundPreviewFromForm() {
     if (hka.length) ob.host_key_algorithms = hka;
     if (p.ssh_client_version.trim()) ob.client_version = p.ssh_client_version.trim();
     if (p.ssh_proxy_mode && p.ssh_proxy_mode !== "none") {
+      const parseSshProxyHosts = (raw) => {
+        const out = [];
+        for (const rawTok of String(raw || "").split(",")) {
+          const tok = rawTok.trim();
+          if (!tok) continue;
+          let h = tok;
+          let ep = null;
+          if (tok.startsWith("[")) {
+            const m = tok.match(/^\[([^\]]+)\](?::(\d+))?$/);
+            if (m) {
+              h = m[1].trim();
+              ep = m[2] ? Number(m[2]) : null;
+            }
+          } else {
+            const firstColon = tok.indexOf(":");
+            const lastColon = tok.lastIndexOf(":");
+            if (firstColon > 0 && firstColon === lastColon) {
+              const portPart = tok.slice(lastColon + 1).trim();
+              if (/^\d+$/.test(portPart)) {
+                const candPort = Number(portPart);
+                if (candPort >= 1 && candPort <= 65535) {
+                  h = tok.slice(0, lastColon).trim();
+                  ep = candPort;
+                }
+              }
+            }
+          }
+          if (h) out.push({ host: h, port: ep && ep >= 1 && ep <= 65535 ? ep : null });
+        }
+        return out;
+      };
+      const parseSshProxySnis = (raw, count) => {
+        const trimmed = String(raw || "").trim();
+        if (!trimmed) return Array(count).fill("");
+        const parts = String(raw || "").split(",").map((s) => s.trim());
+        if (parts.length === 1) return Array(count).fill(parts[0]);
+        return Array.from({ length: count }, (_, idx) => (idx < parts.length ? parts[idx] : ""));
+      };
+
+      const parsedHosts = parseSshProxyHosts(p.ssh_proxy_host);
+      const primaryHost = parsedHosts.length ? parsedHosts[0].host : p.ssh_proxy_host.trim();
+      const pairedSnis = parseSshProxySnis(p.ssh_proxy_sni, parsedHosts.length || 1);
+      const keepSni = p.ssh_proxy_mode === "payload" || (p.ssh_proxy_mode === "http" && !!p.ssh_proxy_tls);
+      const primarySni = keepSni ? (pairedSnis.find((s) => s) || "") : "";
+
       const px = {
         mode: p.ssh_proxy_mode,
-        host: p.ssh_proxy_host.trim(),
+        host: primaryHost,
         port: p.ssh_proxy_port,
       };
       if (p.ssh_proxy_mode === "socks") px.version = p.ssh_proxy_socks_version || "5";
@@ -1554,12 +1688,28 @@ function buildOutboundPreviewFromForm() {
       }
       if ((p.ssh_proxy_mode === "http" || p.ssh_proxy_mode === "payload") && p.ssh_proxy_tls) {
         px.tls = true;
-        if (p.ssh_proxy_sni.trim()) px.sni = p.ssh_proxy_sni.trim();
         if (p.ssh_proxy_fingerprint) px.fingerprint = p.ssh_proxy_fingerprint;
         px.allow_insecure = !!p.ssh_proxy_allow_insecure;
       }
+      if (keepSni && primarySni) {
+        px.sni = primarySni;
+      }
       if (p.ssh_proxy_mode === "payload") {
         px.payload = p.ssh_proxy_payload;
+      }
+      const dailyMb = Number(p.ssh_proxy_daily_mb || 0);
+      const validDailyMb = Number.isFinite(dailyMb) && dailyMb > 0 ? dailyMb : 0;
+      const hostEntries = parsedHosts.map((h, idx) => {
+        const entry = { host: h.host, sni: keepSni ? (pairedSnis[idx] || "") : "" };
+        if (h.port && h.port !== p.ssh_proxy_port) entry.port = h.port;
+        return entry;
+      });
+      if (hostEntries.length > 1 || validDailyMb > 0 || hostEntries.some((e) => e.port != null)) {
+        px.hosts = hostEntries;
+      }
+      if (validDailyMb > 0) {
+        px.host_daily_mb = validDailyMb;
+        px.strict_daily_quota = !!p.ssh_proxy_strict_quota;
       }
       ob._proxy = px;
     }
@@ -3046,6 +3196,20 @@ function bindEvents() {
       }
       syncServerEditorVisibility();
     });
+  });
+
+  document.getElementById("ms-ssh-proxy-daily-mb")?.addEventListener("input", () => {
+    const mbEl = document.getElementById("ms-ssh-proxy-daily-mb");
+    const strictEl = document.getElementById("ms-ssh-proxy-strict-quota");
+    if (!mbEl || !strictEl) return;
+    const cur = Number(mbEl.value || 0);
+    const prev = Number(state.sshDailyMbPrev || 0);
+    if (Number.isFinite(cur) && cur > 0 && prev <= 0) {
+      strictEl.checked = true;
+    } else if (!Number.isFinite(cur) || cur <= 0) {
+      strictEl.checked = false;
+    }
+    state.sshDailyMbPrev = Number.isFinite(cur) && cur > 0 ? cur : 0;
   });
 
   document.querySelectorAll("[data-ssh-payload-preset]").forEach((btn) => {

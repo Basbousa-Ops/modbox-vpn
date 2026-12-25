@@ -502,7 +502,73 @@ class SingboxRunner:
         )
         t_host = str(ob_dict.get("server") or p_host).strip()
         t_port = int(ob_dict.get("server_port") or 22)
-        relay_ips = resolve_server_ipv4s(p_host) or list(self._last_resolved_ips.get(p_host, []))
+
+        raw_hosts = proxy_meta.get("hosts")
+        norm_hosts: list[dict[str, Any]] = []
+        if isinstance(raw_hosts, list):
+            for item in raw_hosts:
+                if isinstance(item, dict):
+                    eh = str(item.get("host") or "").strip()
+                    if not eh:
+                        continue
+                    entry: dict[str, Any] = {
+                        "host": eh,
+                        "sni": str(item.get("sni") or "").strip(),
+                    }
+                    if item.get("port"):
+                        try:
+                            ep = int(item["port"])
+                            if 1 <= ep <= 65535:
+                                entry["port"] = ep
+                        except (TypeError, ValueError):
+                            pass
+                    norm_hosts.append(entry)
+                elif isinstance(item, str) and item.strip():
+                    norm_hosts.append({"host": item.strip(), "sni": ""})
+        if not norm_hosts and p_host:
+            norm_hosts = [
+                {
+                    "host": p_host,
+                    "sni": str(proxy_meta.get("sni") or "").strip(),
+                    "port": p_port,
+                }
+            ]
+
+        hosts_to_resolve: list[str] = []
+        for cand_h in [p_host, *(h["host"] for h in norm_hosts)]:
+            ch = str(cand_h or "").strip()
+            if ch and ch not in hosts_to_resolve:
+                hosts_to_resolve.append(ch)
+
+        relay_ips: list[str] = []
+        resolved_hosts_map: dict[str, list[str]] = {}
+        for cand_h in hosts_to_resolve:
+            # Strip optional :port for DNS resolution if a string host entry carried :port
+            dns_h = cand_h
+            if dns_h.startswith("[") and "]" in dns_h:
+                dns_h = dns_h[1 : dns_h.index("]")]
+            elif dns_h.count(":") == 1 and dns_h.rsplit(":", 1)[1].isdigit():
+                dns_h = dns_h.rsplit(":", 1)[0].strip()
+            ips = resolve_server_ipv4s(dns_h) or list(self._last_resolved_ips.get(dns_h, []))
+            if ips:
+                self._last_resolved_ips[dns_h] = list(ips)
+                resolved_hosts_map[dns_h.strip("[]").lower()] = list(ips)
+                for ip in ips:
+                    if ip not in relay_ips:
+                        relay_ips.append(ip)
+
+        try:
+            host_daily_mb = max(0.0, float(proxy_meta.get("host_daily_mb") or 0.0))
+        except (TypeError, ValueError):
+            host_daily_mb = 0.0
+        if "strict_daily_quota" in proxy_meta:
+            strict_daily_quota = bool(proxy_meta.get("strict_daily_quota"))
+        else:
+            strict_daily_quota = bool(host_daily_mb > 0.0)
+        quota_file = (self.ctx.data_dir / "ssh_host_quota.json") if (self.ctx and self.ctx.data_dir) else None
+        profile_id = str(prof.get("id") or "").strip()
+        primary_ips = resolved_hosts_map.get(p_host.strip("[]").lower()) or relay_ips
+
         relay = SshPayloadRelay(
             proxy_host=p_host,
             proxy_port=p_port,
@@ -512,8 +578,14 @@ class SingboxRunner:
             use_tls=bool(proxy_meta.get("tls", False)),
             sni=str(proxy_meta.get("sni") or ""),
             allow_insecure=bool(proxy_meta.get("allow_insecure", True)),
-            connect_host=relay_ips[0] if relay_ips else p_host,
+            connect_host=primary_ips[0] if primary_ips else p_host,
             log_callback=lambda msg: self.ctx.emit_log("SYSTEM", msg),
+            hosts=norm_hosts,
+            resolved_hosts=resolved_hosts_map,
+            host_daily_mb=host_daily_mb,
+            strict_daily_quota=strict_daily_quota,
+            quota_file=quota_file,
+            profile_id=profile_id,
         )
         port = relay.start()
         return relay, port, relay_ips

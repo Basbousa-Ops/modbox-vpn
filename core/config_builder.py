@@ -457,6 +457,24 @@ def _emit_website_dns_rules(websites: list[dict[str, Any]], server_tag: str) -> 
     return rules
 
 
+def _split_host_port_for_endpoint(spec: str) -> tuple[str, int | None]:
+    """Extract pure host/IP and optional port from 'host', 'host:port', '[ipv6]:port', or bare IPv6."""
+    raw = (spec or "").strip()
+    if not raw:
+        return "", None
+    if raw.startswith("["):
+        m = re.match(r"^\[([^\]]+)\](?::(\d+))?$", raw)
+        if m:
+            p = int(m.group(2)) if m.group(2) else None
+            return m.group(1).strip(), p
+        return raw.strip("[]"), None
+    if raw.count(":") == 1:
+        h_part, p_part = raw.rsplit(":", 1)
+        if p_part.isdigit():
+            return h_part.strip(), int(p_part)
+    return raw, None
+
+
 def _extract_server_endpoints(outbound: dict[str, Any]) -> tuple[list[str], list[int]]:
     """Extract server host(s) and port(s) from any sing-box outbound/endpoint object."""
     hosts: list[str] = []
@@ -480,16 +498,38 @@ def _extract_server_endpoints(outbound: dict[str, Any]) -> tuple[list[str], list
     # Embedded SSH proxy metadata (HTTP/HTTPS, SOCKS, or Payload relay target)
     proxy_cfg = outbound.get("_proxy")
     if isinstance(proxy_cfg, dict) and (proxy_cfg.get("mode") or "none").lower() != "none":
-        p_host = str(proxy_cfg.get("host") or "").strip()
+        p_host, p_host_port = _split_host_port_for_endpoint(str(proxy_cfg.get("host") or ""))
         if p_host and p_host not in hosts:
             hosts.append(p_host)
-        if proxy_cfg.get("port"):
-            try:
-                p_port = int(proxy_cfg["port"])
-                if p_port not in ports:
-                    ports.append(p_port)
-            except (TypeError, ValueError):
-                pass
+        for cand_port in (proxy_cfg.get("port"), p_host_port):
+            if cand_port is not None:
+                try:
+                    p_port = int(cand_port)
+                    if 1 <= p_port <= 65535 and p_port not in ports:
+                        ports.append(p_port)
+                except (TypeError, ValueError):
+                    pass
+        for item in proxy_cfg.get("hosts") or []:
+            h_raw = ""
+            p_raw = None
+            if isinstance(item, dict):
+                h_raw = str(item.get("host") or "").strip()
+                p_raw = item.get("port")
+            elif isinstance(item, str):
+                h_raw = item.strip()
+            if not h_raw:
+                continue
+            h_clean, parsed_port = _split_host_port_for_endpoint(h_raw)
+            if h_clean and h_clean not in hosts:
+                hosts.append(h_clean)
+            for cand_port in (p_raw, parsed_port):
+                if cand_port is not None:
+                    try:
+                        p_int = int(cand_port)
+                        if 1 <= p_int <= 65535 and p_int not in ports:
+                            ports.append(p_int)
+                    except (TypeError, ValueError):
+                        pass
     # Native Cloudflare WARP MASQUE (usque.exe) metadata
     masque_cfg = outbound.get("_warp_masque")
     if isinstance(masque_cfg, dict) and masque_cfg.get("enabled"):
