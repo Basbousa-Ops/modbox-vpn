@@ -166,7 +166,7 @@ def _normalize_ip_cidr(value: str) -> str:
 
 
 def rule_set_tag_and_url(value: str) -> tuple[str, str] | None:
-    """Map 'geosite:category-porn' or 'geoip:eg' to (sing-box tag, SagerNet .srs URL)."""
+    """Map 'geosite:youtube' or 'geoip:eg' to (sing-box tag, SagerNet .srs URL)."""
     low = (value or "").strip().lower()
     if low.startswith("geosite:"):
         name = low.split(":", 1)[1].strip()
@@ -213,10 +213,67 @@ class SplitTunnelModule(BaseModule):
         super().__init__(ctx, manifest_entry)
         self.store = JsonStore(ctx.data_dir / "split_tunnel.json", DEFAULT_SPLIT_DATA)
         self.rule_sets_dir = ctx.data_dir / "rule_sets"
+        self._migration_marker = ctx.data_dir / ".migrated_no_default_porn"
         self._apps_cache: list[dict[str, Any]] | None = None
         self._apps_cache_ts: float = 0.0
+        self._migrate_legacy_default_porn()
+
+    def _migrate_legacy_default_porn(self) -> None:
+        """One-time migration removing auto-seeded legacy porn rule and unreferenced .srs."""
+        if self._migration_marker.exists():
+            return
+        data = self.store.load()
+        websites = data.get("websites")
+        changed = False
+        if isinstance(websites, list):
+            filtered = [
+                w
+                for w in websites
+                if not (
+                    isinstance(w, dict)
+                    and w.get("id") == "35d2fd7f10"
+                    and str(w.get("value") or "").strip().lower() == "geosite:category-porn"
+                )
+            ]
+            if len(filtered) != len(websites):
+                data["websites"] = filtered
+                self.store.save(data)
+                changed = True
+            remaining_websites = filtered
+        else:
+            remaining_websites = []
+
+        still_referenced = any(
+            isinstance(w, dict)
+            and str(w.get("value") or "").strip().lower()
+            in ("geosite:category-porn", "geosite-category-porn", "geosite-category-porn.srs")
+            for w in remaining_websites
+        )
+        if not still_referenced:
+            for candidate in (
+                self.rule_sets_dir / "geosite-category-porn.srs",
+                self.ctx.base_dir / "rule_sets" / "geosite-category-porn.srs",
+            ):
+                try:
+                    if candidate.exists() and candidate.is_file():
+                        candidate.unlink()
+                except OSError:
+                    pass
+
+        try:
+            self._migration_marker.parent.mkdir(parents=True, exist_ok=True)
+            self._migration_marker.write_text("1\n", encoding="utf-8")
+        except OSError:
+            pass
+        if changed:
+            try:
+                self.ctx.emit_log("SYSTEM", "Removed legacy default geosite:category-porn rule.")
+            except Exception:
+                pass
 
     def _load_data(self) -> dict[str, Any]:
+        if not self._migration_marker.exists():
+            self._migrate_legacy_default_porn()
         data = self.store.load()
         for key in ("apps", "websites"):
             items = data.get(key)

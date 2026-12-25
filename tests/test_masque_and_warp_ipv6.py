@@ -272,3 +272,98 @@ def test_gemini_task_supported_regions_grading_and_scoring():
     assert score_warp_probe({**base, "google_gl": "US"}) > score_warp_probe({**base, "google_gl": "CA"})
     assert score_warp_probe({**base, "google_gl": "CA"}) > score_warp_probe({**base, "google_gl": "EG"})
     assert score_warp_probe({**base, "google_gl": "EG"}) > score_warp_probe({**base, "google_gl": "DE"})
+
+
+def test_usque_v5_register_and_socks_cli_flags(tmp_path):
+    import socket
+    import subprocess
+    from pathlib import Path
+    import core.masque_relay as mr
+
+    usque_bin = tmp_path / "usque.exe"
+    usque_bin.write_bytes(b"MZ")
+    cfg_path = tmp_path / "masque.json"
+
+    recorded_register: list[list[str]] = []
+
+    def _fake_run(cmd, **_kw):
+        recorded_register.append(list(cmd))
+        cfg_path.write_text(
+            json.dumps({
+                "private_key": "priv",
+                "endpoint_v4": "162.159.198.2",
+                "endpoint_pub_key": "pub",
+            }),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="Registered", stderr="")
+
+    with patch.object(mr.subprocess, "run", side_effect=_fake_run):
+        cfg = mr.ensure_masque_config(usque_bin, cfg_path, device_name="ModBox-Test")
+    assert cfg["endpoint_v4"] == "162.159.198.2"
+    reg_cmd = recorded_register[0]
+    assert reg_cmd[:2] == [str(usque_bin), "register"]
+    for flag in ("-a", "-c", str(cfg_path), "-l", "en_US", "-m", "PC", "-n", "ModBox-Test"):
+        assert flag in reg_cmd
+
+    # Verify `usque socks` CLI flags (no -i/--initial-packet-size < 1350, preserves -P, --http2, -s, --always-reconnect)
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    listen_port = srv.getsockname()[1]
+
+    recorded_socks: list[list[str]] = []
+
+    class _FakePopen:
+        def __init__(self, cmd, **_kw):
+            recorded_socks.append(list(cmd))
+            self.stdout = None
+            self.pid = 42424
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    try:
+        relay = mr.MasqueRelay(
+            usque_bin,
+            cfg_path,
+            port=listen_port,
+            connect_port=2408,
+            use_http2=True,
+            sni_address="cloudflare.com",
+            mtu=1280,
+        )
+        with patch.object(mr, "_pick_free_local_port", return_value=listen_port), \
+             patch.object(mr.subprocess, "Popen", side_effect=_FakePopen), \
+             patch.object(mr, "assign_process_to_job", return_value=False):
+            bound = relay.start(ready_timeout=1.0)
+            assert bound == listen_port
+            relay.stop()
+    finally:
+        srv.close()
+
+    socks_cmd = recorded_socks[0]
+    assert socks_cmd[:2] == [str(usque_bin), "socks"]
+    for expected_flag in (
+        "-c", str(cfg_path),
+        "-b", "127.0.0.1",
+        "-p", str(listen_port),
+        "-m", "1280",
+        "-d", "1.1.1.1",
+        "-d", "2606:4700:4700::1111",
+        "-k", "60s",
+        "--always-reconnect",
+        "-P", "2408",
+        "--http2",
+        "-s", "cloudflare.com",
+    ):
+        assert expected_flag in socks_cmd
+    assert "-i" not in socks_cmd
+    assert "--initial-packet-size" not in socks_cmd
+    assert Path(mr.DEFAULT_WINDOWS_REPO if hasattr(mr, "DEFAULT_WINDOWS_REPO") else usque_bin).exists()

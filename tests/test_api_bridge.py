@@ -342,15 +342,34 @@ def test_vless_tls_mismatched_sni_sets_insecure_automatically():
 
 
 def test_geosite_rule_set_direct_bypass_passes_singbox_check(tmp_path):
-    """Verify geosite:category-porn -> direct generates valid sing-box 1.14 rule_set & passes check."""
+    """Verify geosite:youtube -> direct generates valid sing-box 1.14 rule_set & passes check."""
+    import json
+    import subprocess
+
     root = Path(__file__).resolve().parent.parent
     shutil.copy(root / "features.json", tmp_path / "features.json")
     (tmp_path / "bin").mkdir(exist_ok=True)
-    shutil.copy(root / "bin" / "sing-box.exe", tmp_path / "bin" / "sing-box.exe")
-    srs_src = root / "data" / "rule_sets" / "geosite-category-porn.srs"
-    if srs_src.exists():
-        (tmp_path / "data" / "rule_sets").mkdir(parents=True, exist_ok=True)
-        shutil.copy(srs_src, tmp_path / "data" / "rule_sets" / "geosite-category-porn.srs")
+    singbox_bin = tmp_path / "bin" / "sing-box.exe"
+    shutil.copy(root / "bin" / "sing-box.exe", singbox_bin)
+
+    # Compile a minimal neutral geosite-youtube.srs offline (zero porn .srs in repo)
+    assert not (root / "data" / "rule_sets" / "geosite-category-porn.srs").exists()
+    srs_dir = tmp_path / "data" / "rule_sets"
+    srs_dir.mkdir(parents=True, exist_ok=True)
+    src_json = tmp_path / "geosite-youtube.json"
+    src_json.write_text(
+        json.dumps({"version": 2, "rules": [{"domain_suffix": ["youtube.com"]}]}),
+        encoding="utf-8",
+    )
+    srs_dst = srs_dir / "geosite-youtube.srs"
+    comp = subprocess.run(
+        [str(singbox_bin), "rule-set", "compile", "-o", str(srs_dst), str(src_json)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert comp.returncode == 0, comp.stdout + "\n" + comp.stderr
+    assert srs_dst.exists() and srs_dst.stat().st_size > 8
 
     ctx = AppContext(tmp_path)
     runner = SingboxRunner(ctx)
@@ -366,18 +385,18 @@ def test_geosite_rule_set_direct_bypass_passes_singbox_check(tmp_path):
             "&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=1a2b3c&type=tcp#GeoTest"
         )
         assert api.call_api("configs_import_text", [uri])["ok"] is True
-        wres = api.call_api("split_add_website", ["geosite:category-porn", "auto", "direct"])
+        wres = api.call_api("split_add_website", ["geosite:youtube", "auto", "direct"])
         assert wres["ok"] is True
         prev = api.get_generated_config()
         assert prev["ok"] is True
         cfg = prev["config"]
-        assert any(rs["tag"] == "geosite-category-porn" for rs in cfg["route"].get("rule_set", []))
+        assert any(rs["tag"] == "geosite-youtube" for rs in cfg["route"].get("rule_set", []))
         assert any(
-            "geosite-category-porn" in (r.get("rule_set") or []) and r.get("outbound") == "direct"
+            "geosite-youtube" in (r.get("rule_set") or []) and r.get("outbound") == "direct"
             for r in cfg["route"]["rules"]
         )
         assert any(
-            "geosite-category-porn" in (r.get("rule_set") or []) and r.get("server") == "direct-dns"
+            "geosite-youtube" in (r.get("rule_set") or []) and r.get("server") == "direct-dns"
             for r in cfg["dns"]["rules"]
         )
         chk = api.validate_current_config()
@@ -401,7 +420,7 @@ def test_updater_semver_check_and_ruleset_refresh(tmp_path, monkeypatch):
     mod = upd.UpdaterModule(ctx, {"id": "updater"})
 
     # Seed a cached .srs file
-    rs_file = tmp_path / "data" / "rule_sets" / "geosite-category-porn.srs"
+    rs_file = tmp_path / "data" / "rule_sets" / "geosite-youtube.srs"
     rs_file.parent.mkdir(parents=True, exist_ok=True)
     rs_file.write_bytes(b"SRS\x01oldpayload")
 
@@ -418,7 +437,7 @@ def test_updater_semver_check_and_ruleset_refresh(tmp_path, monkeypatch):
     def _fake_bytes(url, timeout=25.0, headers=None):
         if "wintun.net" in url:
             return b'<a href="builds/wintun-0.14.2.zip">wintun</a>'
-        if url.endswith("geosite-category-porn.srs"):
+        if url.endswith("geosite-youtube.srs"):
             return b"SRS\x01newpayload"
         return b""
 

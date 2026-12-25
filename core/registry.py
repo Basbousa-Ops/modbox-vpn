@@ -111,6 +111,8 @@ class AppContext:
             target_rs = self.data_dir / "rule_sets"
             target_rs.mkdir(parents=True, exist_ok=True)
             for srs in bundled_rs.glob("*.srs"):
+                if srs.name.lower() == "geosite-category-porn.srs":
+                    continue
                 dst = target_rs / srs.name
                 if not dst.exists():
                     try:

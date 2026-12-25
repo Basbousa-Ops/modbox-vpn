@@ -3,7 +3,7 @@
 "use strict";
 
 const MAX_LOG_LINES = 600;
-const APP_VERSION = "1.3.11";
+const APP_VERSION = "1.3.12";
 
 const t = (key, fallback) => (window.I18N ? window.I18N.t(key, fallback) : (fallback || key));
 

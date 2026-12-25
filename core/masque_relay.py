@@ -1,6 +1,6 @@
 """Native Cloudflare WARP MASQUE (usque.exe) local SOCKS5 relay manager.
 
-Manages auto-registration and subprocess lifecycle for `bin/usque.exe` (v4.2.1),
+Manages auto-registration and subprocess lifecycle for `bin/usque.exe` (v5.0.0),
 exposing a dual-stack TCP+UDP SOCKS5 listener on `127.0.0.1:<port>` for sing-box.
 """
 
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -20,6 +21,9 @@ from core.win_job import assign_process_to_job
 
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+BUNDLED_USQUE_FALLBACK_VER = "5.0.0"
+_MIN_EXECUTABLE_BYTES = 65_536
+_USQUE_VER_RE = re.compile(r"usque\s+version:\s*v?(\d+(?:\.\d+)+)", re.IGNORECASE)
 
 MASQUE_DEFAULT_ENDPOINT_V4 = "162.159.198.2"
 MASQUE_DIRECT_HOSTS: tuple[str, ...] = (
@@ -38,25 +42,111 @@ MASQUE_TUN_EXCLUDE_CIDRS: tuple[str, ...] = (
 )
 
 
+def _parse_usque_semver(version_text: str) -> tuple[int, ...]:
+    m = re.search(r"(\d+(?:\.\d+)+)", str(version_text or ""))
+    if not m:
+        return (0,)
+    parts: list[int] = []
+    for tok in m.group(1).split("."):
+        try:
+            parts.append(int(tok))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts) or (0,)
+
+
+def _pad_semver_pair(a: str, b: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    ta = list(_parse_usque_semver(a))
+    tb = list(_parse_usque_semver(b))
+    n = max(len(ta), len(tb))
+    ta.extend([0] * (n - len(ta)))
+    tb.extend([0] * (n - len(tb)))
+    return tuple(ta), tuple(tb)
+
+
+def probe_usque_version(
+    usque_bin: Path,
+    version_file: Path | None = None,
+    fallback: str = BUNDLED_USQUE_FALLBACK_VER,
+) -> str:
+    """Probe usque version safely via `usque version` (matching stdout+stderr) or version_file."""
+    p = Path(usque_bin)
+    if p.exists() and p.is_file():
+        try:
+            size = p.stat().st_size
+        except OSError:
+            size = 0
+        if size >= _MIN_EXECUTABLE_BYTES:
+            try:
+                res = subprocess.run(
+                    [str(p), "version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    creationflags=CREATE_NO_WINDOW,
+                    cwd=str(p.parent),
+                )
+                combined = (res.stdout or "") + "\n" + (res.stderr or "")
+                m = _USQUE_VER_RE.search(combined)
+                if m:
+                    return m.group(1)
+            except (OSError, subprocess.SubprocessError, Exception):
+                pass
+    if version_file is not None:
+        vf = Path(version_file)
+        if vf.exists() and vf.is_file():
+            try:
+                v = vf.read_text(encoding="utf-8").strip().lstrip("vV")
+                if v and _parse_usque_semver(v) != (0,):
+                    return v
+            except OSError:
+                pass
+    return fallback
+
+
 def find_usque_binary(base_dir: Path, data_dir: Path | None = None) -> Path | None:
-    """Locate `usque.exe` in dev workspace, user data dir, or PyInstaller bundle."""
-    candidates: list[Path] = []
+    """Locate `usque.exe`, preferring newer bundled binary and cleaning stale dynamic copies."""
+    dyn_bin: Path | None = None
     if data_dir is not None:
-        candidates.append(Path(data_dir) / "bin" / "usque.exe")
-    candidates.extend(
-        [
-            Path(base_dir) / "bin" / "usque.exe",
-            Path(base_dir) / "usque.exe",
-        ]
-    )
+        candidate = Path(data_dir) / "bin" / "usque.exe"
+        if candidate.exists() and candidate.is_file():
+            dyn_bin = candidate
+
+    bundled_candidates = [
+        Path(base_dir) / "bin" / "usque.exe",
+        Path(base_dir) / "usque.exe",
+    ]
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
-        candidates.append(Path(meipass) / "bin" / "usque.exe")
-        candidates.append(Path(meipass) / "usque.exe")
-    for p in candidates:
+        bundled_candidates.append(Path(meipass) / "bin" / "usque.exe")
+        bundled_candidates.append(Path(meipass) / "usque.exe")
+
+    bundled_bin: Path | None = None
+    for p in bundled_candidates:
         if p.exists() and p.is_file():
-            return p
-    return None
+            bundled_bin = p
+            break
+
+    if dyn_bin is not None:
+        if bundled_bin is not None:
+            dyn_ver_file = dyn_bin.parent / ".usque_version"
+            dyn_ver = probe_usque_version(dyn_bin, version_file=dyn_ver_file, fallback="")
+            bundled_ver = probe_usque_version(bundled_bin, fallback=BUNDLED_USQUE_FALLBACK_VER)
+            dyn_tuple = _parse_usque_semver(dyn_ver)
+            bundled_tuple = _parse_usque_semver(bundled_ver)
+            if dyn_tuple != (0,) and bundled_tuple != (0,):
+                dyn_pad, bundled_pad = _pad_semver_pair(dyn_ver, bundled_ver)
+                if dyn_pad <= bundled_pad:
+                    for stale in (dyn_bin, dyn_bin.parent / "usque.exe.bak", dyn_ver_file):
+                        try:
+                            if stale.exists():
+                                stale.unlink()
+                        except OSError:
+                            pass
+                    return bundled_bin
+        return dyn_bin
+
+    return bundled_bin
 
 
 def _pick_free_local_port(preferred: int = 0) -> int:

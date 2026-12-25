@@ -33,10 +33,10 @@ def _sample_vless_profile() -> dict:
     )
 
 
-def test_bundled_singbox_version_is_1_14_9():
+def test_bundled_singbox_version_is_1_14_11():
     res = subprocess.run([str(SINGBOX_BIN), "version"], capture_output=True, text=True)
     assert res.returncode == 0
-    assert "1.14.9" in (res.stdout + res.stderr)
+    assert "1.14.11" in (res.stdout + res.stderr)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows-only Job Object test")
@@ -85,7 +85,7 @@ def test_hosts_dns_pinning_and_resilient_fallback_pass_singbox_check(tmp_path):
     assert "9.9.9.9" in all_servers
     assert "8.8.8.8" in all_servers
 
-    # Validate against real sing-box 1.14.9
+    # Validate against real sing-box 1.14.11
     cfg_file = tmp_path / "hosts_dns_check.json"
     cfg_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     res = subprocess.run([str(SINGBOX_BIN), "check", "-c", str(cfg_file)], capture_output=True, text=True)

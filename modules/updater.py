@@ -26,6 +26,11 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from core.masque_relay import (
+    BUNDLED_USQUE_FALLBACK_VER,
+    find_usque_binary,
+    probe_usque_version,
+)
 from core.storage import JsonStore
 from modules.base import BaseModule
 
@@ -233,18 +238,59 @@ class UpdaterModule(BaseModule):
                 changed = True
         summary = cfg.get("last_check_summary")
         if isinstance(summary, dict):
+            summary = dict(summary)
             app_sum = summary.get("app")
             if isinstance(app_sum, dict) and (
                 _is_legacy_vps_url(app_sum.get("update_url"))
                 or _is_legacy_vps_url(app_sum.get("download_url"))
             ):
-                summary = dict(summary)
                 summary.pop("app", None)
                 cfg["last_check_summary"] = summary
+                changed = True
+            reconciled_summary, summary_changed = self._reconcile_summary_with_installed(summary)
+            if summary_changed:
+                cfg["last_check_summary"] = reconciled_summary
                 changed = True
         if changed:
             self.store.save(cfg)
         return cfg
+
+    def _reconcile_summary_with_installed(self, summary: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Reconcile cached core/usque update summary against live installed versions."""
+        if not isinstance(summary, dict):
+            return {}, False
+        out = dict(summary)
+        changed = False
+
+        core_sum = out.get("core")
+        if isinstance(core_sum, dict):
+            cur_core = str(self._current_core_info().get("version") or "").strip()
+            if cur_core and cur_core not in ("unknown", "not found") and not cur_core.startswith("error:"):
+                latest = str(core_sum.get("latest") or "").strip().lstrip("vV")
+                avail = bool(latest and is_newer_version(latest, cur_core))
+                if core_sum.get("current") != cur_core or bool(core_sum.get("update_available")) != avail:
+                    updated_core = dict(core_sum)
+                    updated_core["current"] = cur_core
+                    updated_core["update_available"] = avail
+                    out["core"] = updated_core
+                    changed = True
+
+        usq_sum = out.get("usque")
+        if isinstance(usq_sum, dict):
+            cur_usq = str(self._current_usque_info().get("version") or "").strip()
+            if cur_usq and cur_usq not in ("unknown", "not found"):
+                latest = str(usq_sum.get("latest") or "").strip().lstrip("vV")
+                avail = bool(latest and is_newer_version(latest, cur_usq))
+                if "download_url" in usq_sum and not usq_sum.get("download_url"):
+                    avail = False
+                if usq_sum.get("current") != cur_usq or bool(usq_sum.get("update_available")) != avail:
+                    updated_usq = dict(usq_sum)
+                    updated_usq["current"] = cur_usq
+                    updated_usq["update_available"] = avail
+                    out["usque"] = updated_usq
+                    changed = True
+
+        return out, changed
 
     # ---------------- HTTP helper (proxy-aware when VPN is connected) ----------------
 
@@ -336,31 +382,26 @@ class UpdaterModule(BaseModule):
             except Exception:
                 pass
         if self.ctx.registry:
-            return str(self.ctx.registry.get_manifest().get("version") or "1.3.11")
-        return "1.3.11"
+            return str(self.ctx.registry.get_manifest().get("version") or "1.3.12")
+        return "1.3.12"
 
     def _find_usque_path(self) -> Path | None:
-        candidates = [
-            self.ctx.data_dir / "bin" / "usque.exe",
-            self.ctx.base_dir / "bin" / "usque.exe",
-        ]
-        for p in candidates:
-            if p.exists() and p.is_file():
-                return p
-        return None
+        return find_usque_binary(self.ctx.base_dir, self.ctx.data_dir)
 
     def _current_usque_info(self) -> dict[str, Any]:
         p = self._find_usque_path()
-        ver_file = self.ctx.data_dir / "bin" / ".usque_version"
-        ver = "4.2.1" if p else "not found"
-        if ver_file.exists():
-            try:
-                v = ver_file.read_text(encoding="utf-8").strip().lstrip("vV")
-                if v:
-                    ver = v
-            except OSError:
-                pass
-        return {"version": ver, "path": str(p) if p else ""}
+        if p is None:
+            return {"version": "not found", "path": ""}
+        dyn_bin = self.ctx.data_dir / "bin" / "usque.exe"
+        ver_file: Path | None = None
+        try:
+            if p.resolve() == dyn_bin.resolve():
+                ver_file = self.ctx.data_dir / "bin" / ".usque_version"
+        except OSError:
+            if p == dyn_bin:
+                ver_file = self.ctx.data_dir / "bin" / ".usque_version"
+        ver = probe_usque_version(p, version_file=ver_file, fallback=BUNDLED_USQUE_FALLBACK_VER)
+        return {"version": ver, "path": str(p)}
 
     # ---------------- Upstream version checks ----------------
 
@@ -1064,32 +1105,95 @@ try {{
                 return {"ok": False, "error": "No Windows amd64 usque release zip found."}
             self.ctx.emit_log("UPDATER", f"Downloading usque {info['latest']}...")
             zip_bytes = self._fetch_bytes(url, timeout=60.0)
-            exe_bytes: bytes | None = None
-            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-                for member in zf.namelist():
-                    if member.lower().endswith("usque.exe"):
-                        exe_bytes = zf.read(member)
-                        break
-            if not exe_bytes or not exe_bytes.startswith(b"MZ"):
-                return {"ok": False, "error": "Downloaded archive did not contain a valid usque.exe."}
-            target_bin = self.ctx.data_dir / "bin"
-            target_bin.mkdir(parents=True, exist_ok=True)
-            was_connected = bool(self.ctx.runner and self.ctx.runner.is_running)
-            if was_connected and self.ctx.runner:
-                self.ctx.runner.disconnect()
-                time.sleep(0.4)
-            (target_bin / "usque.exe").write_bytes(exe_bytes)
-            (target_bin / ".usque_version").write_text(str(info["latest"]), encoding="utf-8")
+            with tempfile.TemporaryDirectory(prefix="modbox_usque_upd_") as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                extracted_exe: Path | None = None
+                with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                    for member in zf.namelist():
+                        if member.lower().endswith("usque.exe"):
+                            exe_bytes = zf.read(member)
+                            if exe_bytes.startswith(b"MZ"):
+                                extracted_exe = tmp_path / "usque.exe"
+                                extracted_exe.write_bytes(exe_bytes)
+                            break
+                if not extracted_exe or not extracted_exe.exists():
+                    return {"ok": False, "error": "Downloaded archive did not contain a valid usque.exe."}
+
+                chk = subprocess.run(
+                    [str(extracted_exe), "--help"],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+                    cwd=str(tmp_path),
+                )
+                help_out = (chk.stdout or chk.stderr or "").strip()
+                if chk.returncode != 0 or not help_out:
+                    return {"ok": False, "error": f"New usque binary failed verification: {chk.stderr or chk.stdout}"}
+                try:
+                    if extracted_exe.stat().st_size >= 65_536 and not probe_usque_version(extracted_exe, fallback=""):
+                        return {"ok": False, "error": "New usque binary failed version probe."}
+                except OSError:
+                    pass
+
+                target_bin = self.ctx.data_dir / "bin"
+                target_bin.mkdir(parents=True, exist_ok=True)
+                target_exe = target_bin / "usque.exe"
+                staging_exe = target_bin / "usque.exe.new"
+                backup_exe = target_bin / "usque.exe.bak"
+                ver_file = target_bin / ".usque_version"
+
+                was_connected = bool(self.ctx.runner and self.ctx.runner.is_running)
+                if was_connected and self.ctx.runner:
+                    self.ctx.runner.disconnect()
+                    time.sleep(0.4)
+
+                try:
+                    shutil.copy2(extracted_exe, staging_exe)
+                    if target_exe.exists():
+                        shutil.copy2(target_exe, backup_exe)
+                    os.replace(staging_exe, target_exe)
+                    installed_ver = probe_usque_version(target_exe, fallback=str(info["latest"]))
+                    tmp_ver = target_bin / ".usque_version.tmp"
+                    tmp_ver.write_text(str(installed_ver or info["latest"]), encoding="utf-8")
+                    os.replace(tmp_ver, ver_file)
+                except Exception as swap_exc:
+                    if staging_exe.exists():
+                        try:
+                            staging_exe.unlink()
+                        except OSError:
+                            pass
+                    if backup_exe.exists():
+                        try:
+                            os.replace(backup_exe, target_exe)
+                        except OSError:
+                            pass
+                    return {"ok": False, "error": f"Failed to install usque.exe: {swap_exc}"}
+                finally:
+                    if backup_exe.exists():
+                        try:
+                            backup_exe.unlink()
+                        except OSError:
+                            pass
+
             reconnected_msg = ""
             if was_connected and self.ctx.runner:
                 r = self.ctx.runner.reconnect()
                 reconnected_msg = " & reconnected!" if r.get("ok") else ""
-            self.ctx.emit_log("UPDATER", f"Updated usque MASQUE core to {info['latest']}{reconnected_msg}")
+
+            installed_ver = probe_usque_version(target_exe, version_file=ver_file, fallback=str(info["latest"]))
+            cfg = self.store.load()
+            summary = dict(cfg.get("last_check_summary") or {})
+            summary["usque"] = {**info, "current": installed_ver, "update_available": False}
+            cfg["last_check_summary"] = summary
+            self.store.save(cfg)
+
+            self.ctx.emit_log("UPDATER", f"Updated usque MASQUE core to {installed_ver}{reconnected_msg}")
             return {
                 "ok": True,
                 "updated": True,
-                "version": info["latest"],
-                "message": f"Updated usque to {info['latest']}{reconnected_msg}",
+                "version": installed_ver,
+                "message": f"Updated usque to {installed_ver}{reconnected_msg}",
                 "state": self.get_state(),
             }
         except Exception as exc:
@@ -1309,6 +1413,10 @@ try {{
 
     def get_state(self) -> dict[str, Any]:
         cfg = self._load_migrated_config()
+        summary, summary_changed = self._reconcile_summary_with_installed(cfg.get("last_check_summary") or {})
+        if summary_changed:
+            cfg["last_check_summary"] = summary
+            self.store.save(cfg)
         return {
             "settings": {
                 "auto_check": bool(cfg.get("auto_check", True)),
@@ -1330,13 +1438,16 @@ try {{
             "app_version": self._current_app_version(),
             "last_checked_at": int(cfg.get("last_checked_at") or 0),
             "last_rulesets_updated_at": int(cfg.get("last_rulesets_updated_at") or 0),
-            "last_check_summary": cfg.get("last_check_summary") or {},
+            "last_check_summary": summary,
             "busy": self._busy,
         }
 
     def get_status(self) -> dict[str, Any]:
         cfg = self._load_migrated_config()
-        summary = cfg.get("last_check_summary") or {}
+        summary, summary_changed = self._reconcile_summary_with_installed(cfg.get("last_check_summary") or {})
+        if summary_changed:
+            cfg["last_check_summary"] = summary
+            self.store.save(cfg)
         app_sum = summary.get("app") or {}
         cur_ver = self._current_app_version()
         raw_latest = str(app_sum.get("latest") or "").strip().lstrip("vV")

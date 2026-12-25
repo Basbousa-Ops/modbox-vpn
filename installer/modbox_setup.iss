@@ -1,6 +1,6 @@
 ; ModBox VPN Windows Installer (Inno Setup 6)
 #define MyAppName "ModBox VPN"
-#define MyAppVersion "1.3.11"
+#define MyAppVersion "1.3.12"
 #define MyAppPublisher "ModBox"
 #define MyAppExeName "ModBoxVPN.exe"
 #define MyAppMutex "Local\ModBoxVPN_SingleInstance_v1"
@@ -51,8 +51,11 @@ Source: "..\assets\modbox.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\assets\modbox.png"; DestDir: "{app}\assets"; Flags: ignoreversion
 ; Default module manifest template
 Source: "..\features.json"; DestDir: "{app}"; Flags: ignoreversion
-; Pre-cached public rule-sets (e.g. geosite-category-porn.srs)
+; Pre-cached public rule-sets (if any)
 Source: "..\data\rule_sets\*.srs"; DestDir: "{app}\rule_sets"; Flags: ignoreversion skipifsourcedoesntexist
+
+[InstallDelete]
+Type: files; Name: "{app}\rule_sets\geosite-category-porn.srs"
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\assets\modbox.ico"

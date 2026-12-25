@@ -502,3 +502,205 @@ def test_update_banner_locale_keys_present():
         for key in ("upd.banner_title", "upd.banner_update_now", "upd.banner_later"):
             assert key in data and isinstance(data[key], str) and data[key].strip()
         assert "{version}" in data["upd.banner_title"]
+
+
+def test_probe_usque_version_stderr_prefix_and_small_mz_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from core.masque_relay import BUNDLED_USQUE_FALLBACK_VER, probe_usque_version
+    from core.singbox_runner import _probe_singbox_version
+
+    assert BUNDLED_USQUE_FALLBACK_VER == "5.0.0"
+
+    # Small dummy b"MZ" binary must NOT spawn subprocess or raise WinError 193/216
+    small_bin = tmp_path / "usque.exe"
+    small_bin.write_bytes(b"MZ" + b"\x00" * 64)
+    ver_file = tmp_path / ".usque_version"
+    ver_file.write_text("4.2.1", encoding="utf-8")
+
+    spawn_calls: list[list[str]] = []
+
+    def _forbid_spawn(*_a, **_kw):
+        spawn_calls.append(list(_a[0]))
+        raise AssertionError("subprocess.run must not be called for <65536 byte stub")
+
+    monkeypatch.setattr("core.masque_relay.subprocess.run", _forbid_spawn)
+    assert probe_usque_version(small_bin, version_file=ver_file) == "4.2.1"
+    assert probe_usque_version(small_bin) == BUNDLED_USQUE_FALLBACK_VER
+    assert _probe_singbox_version(small_bin) == ""
+    assert spawn_calls == []
+
+    # Large binary (>= 65536 bytes): parses `usque version: v5.0.0` despite stderr timestamp lines
+    large_bin = tmp_path / "usque_real.exe"
+    large_bin.write_bytes(b"MZ" + b"\x00" * 70_000)
+
+    def _fake_usque_run(cmd, **_kw):
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="usque version: v5.0.0\nCommit: 671805cc9fd54748ace416710c886d556fb33bd0\n",
+            stderr=(
+                "2026/12/25 20:41:12 EET Config file not found: failed to open config file\n"
+                "2026/12/25 20:41:12 EET You may only use the register command to generate one.\n"
+            ),
+        )
+
+    monkeypatch.setattr("core.masque_relay.subprocess.run", _fake_usque_run)
+    assert probe_usque_version(large_bin, version_file=ver_file) == "5.0.0"
+
+    # OSError guard if subprocess.run fails on >=65536 byte unexecutable binary
+    monkeypatch.setattr("core.masque_relay.subprocess.run", MagicMock(side_effect=OSError("bad exe")))
+    monkeypatch.setattr("core.singbox_runner.subprocess.run", MagicMock(side_effect=OSError("bad exe")))
+    assert probe_usque_version(large_bin, version_file=ver_file) == "4.2.1"
+    assert probe_usque_version(large_bin) == BUNDLED_USQUE_FALLBACK_VER
+    assert _probe_singbox_version(large_bin) == ""
+
+
+def test_stale_dynamic_usque_and_singbox_override_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import core.masque_relay as mr
+    import core.singbox_runner as sr
+    from core.registry import AppContext
+
+    base_dir = tmp_path / "app"
+    data_dir = tmp_path / "data"
+    (base_dir / "bin").mkdir(parents=True)
+    (data_dir / "bin").mkdir(parents=True)
+
+    bun_uq = base_dir / "bin" / "usque.exe"
+    dyn_uq = data_dir / "bin" / "usque.exe"
+    dyn_uq_bak = data_dir / "bin" / "usque.exe.bak"
+    dyn_uq_ver = data_dir / "bin" / ".usque_version"
+
+    bun_uq.write_bytes(b"MZ" + b"\x00" * 70_000)
+    dyn_uq.write_bytes(b"MZ" + b"\x00" * 70_000)
+    dyn_uq_bak.write_bytes(b"MZ")
+    dyn_uq_ver.write_text("4.2.1", encoding="utf-8")
+
+    # 1. Stale dynamic usque (4.2.1 <= bundled 5.0.0) -> cleaned up & bundled returned
+    monkeypatch.setattr(mr, "probe_usque_version", lambda p, version_file=None, fallback="5.0.0": (
+        version_file.read_text(encoding="utf-8").strip()
+        if version_file and version_file.exists()
+        else ("5.0.0" if Path(p) == bun_uq else fallback)
+    ))
+    chosen_uq = mr.find_usque_binary(base_dir, data_dir)
+    assert chosen_uq == bun_uq
+    assert not dyn_uq.exists()
+    assert not dyn_uq_bak.exists()
+    assert not dyn_uq_ver.exists()
+
+    # 2. Newer dynamic usque (5.1.0 > bundled 5.0.0) -> preserved & preferred
+    dyn_uq.write_bytes(b"MZ" + b"\x00" * 70_000)
+    dyn_uq_ver.write_text("5.1.0", encoding="utf-8")
+    assert mr.find_usque_binary(base_dir, data_dir) == dyn_uq
+    assert dyn_uq.exists()
+
+    # 3. SingboxRunner.find_core_binary: stale dynamic (1.14.9 <= bundled 1.14.11) -> cleaned up
+    bun_sb = base_dir / "bin" / "sing-box.exe"
+    dyn_sb = data_dir / "bin" / "sing-box.exe"
+    dyn_sb_bak = data_dir / "bin" / "sing-box.exe.bak"
+    bun_sb.write_bytes(b"MZ" + b"\x00" * 70_000)
+    dyn_sb.write_bytes(b"MZ" + b"\x00" * 70_000)
+    dyn_sb_bak.write_bytes(b"MZ")
+
+    monkeypatch.setattr(sr, "_probe_singbox_version", lambda p: "1.14.9" if Path(p) == dyn_sb else "1.14.11")
+    ctx = AppContext(base_dir, data_dir=data_dir)
+    runner = sr.SingboxRunner(ctx)
+    assert runner.find_core_binary() == bun_sb
+    assert not dyn_sb.exists()
+    assert not dyn_sb_bak.exists()
+
+    # 4. Newer dynamic sing-box (1.15.0 > bundled 1.14.11) -> preserved & preferred
+    dyn_sb.write_bytes(b"MZ" + b"\x00" * 70_000)
+    monkeypatch.setattr(sr, "_probe_singbox_version", lambda p: "1.15.0" if Path(p) == dyn_sb else "1.14.11")
+    runner.invalidate_core_version_cache()
+    assert runner.find_core_binary() == dyn_sb
+    assert dyn_sb.exists()
+
+
+def test_usque_version_scoping_and_core_summary_reconciliation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import modules.updater as upd
+
+    mod, ctx = _make_updater(tmp_path, app_version="1.3.12")
+    (ctx.base_dir / "bin").mkdir(parents=True)
+    bun_uq = ctx.base_dir / "bin" / "usque.exe"
+    bun_uq.write_bytes(b"MZ" + b"\x00" * 64)
+    # Stray .usque_version in data_dir/bin must be ignored when bundled binary is active
+    (ctx.data_dir / "bin").mkdir(parents=True)
+    (ctx.data_dir / "bin" / ".usque_version").write_text("4.2.1", encoding="utf-8")
+
+    monkeypatch.setattr(upd, "find_usque_binary", lambda *_a: bun_uq)
+    info_bun = mod._current_usque_info()
+    assert info_bun["version"] == "5.0.0"
+    assert info_bun["path"] == str(bun_uq)
+
+    # When dynamic binary is active, data_dir/bin/.usque_version is used
+    dyn_uq = ctx.data_dir / "bin" / "usque.exe"
+    dyn_uq.write_bytes(b"MZ" + b"\x00" * 64)
+    (ctx.data_dir / "bin" / ".usque_version").write_text("5.1.0", encoding="utf-8")
+    monkeypatch.setattr(upd, "find_usque_binary", lambda *_a: dyn_uq)
+    info_dyn = mod._current_usque_info()
+    assert info_dyn["version"] == "5.1.0"
+
+    # Reconcile stale core & usque update_available flags against live installed versions
+    cfg = mod.store.load()
+    cfg["last_check_summary"] = {
+        "core": {"current": "1.14.9", "latest": "1.14.11", "update_available": True, "download_url": "https://x/sb.zip"},
+        "usque": {"current": "4.2.1", "latest": "5.0.0", "update_available": True, "download_url": "https://x/uq.zip"},
+    }
+    mod.store.save(cfg)
+    monkeypatch.setattr(mod, "_current_core_info", lambda: {"version": "1.14.11", "raw_version": "sing-box version 1.14.11", "path": ""})
+    monkeypatch.setattr(mod, "_current_usque_info", lambda: {"version": "5.0.0", "path": str(bun_uq)})
+
+    state = mod.get_state()
+    assert state["last_check_summary"]["core"]["current"] == "1.14.11"
+    assert state["last_check_summary"]["core"]["update_available"] is False
+    assert state["last_check_summary"]["usque"]["current"] == "5.0.0"
+    assert state["last_check_summary"]["usque"]["update_available"] is False
+    assert mod.get_status()["core_update_available"] is False
+
+
+def test_update_usque_atomic_swap_and_verification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import modules.updater as upd
+
+    mod, ctx = _make_updater(tmp_path, app_version="1.3.12")
+    new_payload = b"MZ" + b"\x00" * 70_000
+    zip_bytes = _make_release_zip({"usque.exe": new_payload})
+
+    monkeypatch.setattr(
+        mod,
+        "_check_usque_latest",
+        lambda: {
+            "current": "4.2.1",
+            "latest": "5.0.0",
+            "update_available": True,
+            "asset_name": "usque_5.0.0_windows_amd64.zip",
+            "download_url": "https://example.invalid/usque_5.0.0_windows_amd64.zip",
+        },
+    )
+    monkeypatch.setattr(mod, "_fetch_bytes", lambda *_a, **_kw: zip_bytes)
+
+    def _fake_subprocess_run(cmd, **_kw):
+        if "--help" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="Usage: usque [command]\n", stderr="")
+        if "version" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout="usque version: v5.0.0\n",
+                stderr="2026/12/25 20:41:12 EET Config file not found\n",
+            )
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(upd.subprocess, "run", _fake_subprocess_run)
+    monkeypatch.setattr("core.masque_relay.subprocess.run", _fake_subprocess_run)
+
+    res = mod.update_usque()
+    assert res["ok"] is True
+    assert res["updated"] is True
+    assert res["version"] == "5.0.0"
+
+    installed = ctx.data_dir / "bin" / "usque.exe"
+    assert installed.exists()
+    assert installed.read_bytes() == new_payload
+    assert (ctx.data_dir / "bin" / ".usque_version").read_text(encoding="utf-8").strip() == "5.0.0"
+    assert not (ctx.data_dir / "bin" / "usque.exe.new").exists()
+    assert not (ctx.data_dir / "bin" / "usque.exe.bak").exists()
+    assert mod.store.load()["last_check_summary"]["usque"]["update_available"] is False

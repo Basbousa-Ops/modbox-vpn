@@ -44,6 +44,46 @@ def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text or "").strip()
 
 
+def _parse_core_semver(version_text: str) -> tuple[int, ...]:
+    m = re.search(r"(\d+(?:\.\d+)+)", str(version_text or ""))
+    if not m:
+        return (0,)
+    parts: list[int] = []
+    for tok in m.group(1).split("."):
+        try:
+            parts.append(int(tok))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts) or (0,)
+
+
+def _probe_singbox_version(path: Path) -> str:
+    """Safely probe `sing-box version` for binaries >= 65536 bytes; return '' on error/stub."""
+    p = Path(path)
+    if not p.exists() or not p.is_file():
+        return ""
+    try:
+        if p.stat().st_size < 65_536:
+            return ""
+    except OSError:
+        return ""
+    try:
+        res = subprocess.run(
+            [str(p), "version"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        if res.returncode != 0:
+            return ""
+        combined = (res.stdout or "") + "\n" + (res.stderr or "")
+        m = re.search(r"(\d+(?:\.\d+)+)", combined)
+        return m.group(1) if m else ""
+    except (OSError, subprocess.SubprocessError, Exception):
+        return ""
+
+
 def _is_windows_admin() -> bool:
     if os.name != "nt":
         return False
@@ -238,22 +278,45 @@ class SingboxRunner:
             cp = cached[1]
             if cp is None or (cp.exists() and cp.is_file()):
                 return cp
-        candidates = []
         if custom:
-            candidates.append(Path(custom))
-        candidates.extend(
-            [
-                self.ctx.data_dir / "bin" / "sing-box.exe",
-                self.ctx.base_dir / "bin" / "sing-box.exe",
-                self.ctx.base_dir / "sing-box.exe",
-            ]
-        )
-        for p in candidates:
+            p = Path(custom)
             if p.exists() and p.is_file():
                 self._cached_core_path = (custom, p)
                 return p
-        self._cached_core_path = (custom, None)
-        return None
+        dyn_bin = self.ctx.data_dir / "bin" / "sing-box.exe"
+        has_dyn = dyn_bin.exists() and dyn_bin.is_file()
+        bundled_bin: Path | None = None
+        for bp in (
+            self.ctx.base_dir / "bin" / "sing-box.exe",
+            self.ctx.base_dir / "sing-box.exe",
+        ):
+            if bp.exists() and bp.is_file():
+                bundled_bin = bp
+                break
+
+        if has_dyn and bundled_bin is not None:
+            dyn_ver = _probe_singbox_version(dyn_bin)
+            bundled_ver = _probe_singbox_version(bundled_bin)
+            dyn_t = _parse_core_semver(dyn_ver)
+            bun_t = _parse_core_semver(bundled_ver)
+            if dyn_t != (0,) and bun_t != (0,):
+                n = max(len(dyn_t), len(bun_t))
+                dyn_pad = dyn_t + (0,) * (n - len(dyn_t))
+                bun_pad = bun_t + (0,) * (n - len(bun_t))
+                if dyn_pad <= bun_pad:
+                    for stale in (dyn_bin, dyn_bin.parent / "sing-box.exe.bak"):
+                        try:
+                            if stale.exists():
+                                stale.unlink()
+                        except OSError:
+                            pass
+                    self._cached_core_version = None
+                    self._cached_core_path = (custom, bundled_bin)
+                    return bundled_bin
+
+        chosen = dyn_bin if has_dyn else bundled_bin
+        self._cached_core_path = (custom, chosen)
+        return chosen
 
     def invalidate_core_version_cache(self) -> None:
         with self._lock:

@@ -95,9 +95,21 @@ Copy-Item -Path (Join-Path $Root 'ui') -Destination (Join-Path $BundleDir 'ui') 
 Copy-Item -Path (Join-Path $Root 'assets') -Destination (Join-Path $BundleDir 'assets') -Recurse -Force
 Copy-Item -Path (Join-Path $Root 'bin') -Destination (Join-Path $BundleDir 'bin') -Recurse -Force
 Copy-Item -Path (Join-Path $Root 'features.json') -Destination (Join-Path $BundleDir 'features.json') -Force
-if (Test-Path (Join-Path $Root 'data\rule_sets')) {
-    New-Item -ItemType Directory -Path (Join-Path $BundleDir 'rule_sets') -Force | Out-Null
-    Copy-Item -Path (Join-Path $Root 'data\rule_sets\*.srs') -Destination (Join-Path $BundleDir 'rule_sets') -Force -ErrorAction SilentlyContinue
+$DataRuleSets = Join-Path $Root 'data\rule_sets'
+if (Test-Path (Join-Path $DataRuleSets 'geosite-category-porn.srs')) {
+    throw 'data\rule_sets\geosite-category-porn.srs must not exist.'
+}
+if (Test-Path $DataRuleSets) {
+    $SrsFiles = Get-ChildItem -Path $DataRuleSets -Filter '*.srs' -File -ErrorAction SilentlyContinue
+    if ($SrsFiles) {
+        New-Item -ItemType Directory -Path (Join-Path $BundleDir 'rule_sets') -Force | Out-Null
+        foreach ($srs in $SrsFiles) {
+            Copy-Item -Path $srs.FullName -Destination (Join-Path $BundleDir "rule_sets\$($srs.Name)") -Force
+        }
+    }
+}
+if (Test-Path (Join-Path $BundleDir 'rule_sets\geosite-category-porn.srs')) {
+    throw 'geosite-category-porn.srs must not be present in bundle!'
 }
 $ZipOut = Join-Path $Root "dist\ModBoxVPN-win64-$AppVersion.zip"
 if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }

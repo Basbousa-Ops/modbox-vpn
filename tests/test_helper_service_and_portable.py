@@ -92,7 +92,7 @@ def test_helper_verify_singbox_binary(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     sb = bin_dir / "sing-box.exe"
-    payload = b"fake-sing-box-binary-v1.14.9"
+    payload = b"fake-sing-box-binary-v1.14.11"
     sb.write_bytes(payload)
     digest = hashlib.sha256(payload).hexdigest()
 
@@ -161,7 +161,7 @@ def test_helper_command_allowlist_and_sid_exe_checks(tmp_path: Path, monkeypatch
 
 def test_packaging_and_module_registry_contracts() -> None:
     manifest = json.loads((ROOT / "features.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.3.11"
+    assert manifest["version"] == "1.3.12"
     mods = {m["id"]: m for m in manifest["modules"]}
     expected_c_mods = {
         "ip_quality": ("modules.ip_quality", "IpQualityModule"),
@@ -189,10 +189,10 @@ def test_packaging_and_module_registry_contracts() -> None:
         assert f'"{mpath}"' in spec_txt
 
     iss_txt = (ROOT / "installer" / "modbox_setup.iss").read_text(encoding="utf-8")
-    assert '#define MyAppVersion "1.3.11"' in iss_txt
+    assert '#define MyAppVersion "1.3.12"' in iss_txt
     assert "ModBoxVPNHelper" in iss_txt
     assert "sing-box.sha256" in iss_txt
 
     ver_txt = (ROOT / "installer" / "version_info.txt").read_text(encoding="utf-8")
-    assert "1.3.11.0" in ver_txt
-    assert "u'1.3.11'" in ver_txt
+    assert "1.3.12.0" in ver_txt
+    assert "u'1.3.12'" in ver_txt
