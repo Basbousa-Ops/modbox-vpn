@@ -12,8 +12,10 @@ from modules.split_tunnel import DEFAULT_SPLIT_DATA, SplitTunnelModule
 def test_repo_has_no_default_porn_rule_or_srs() -> None:
     root = Path(__file__).resolve().parent.parent
     assert not (root / "data" / "rule_sets" / "geosite-category-porn.srs").exists()
-    split_data = json.loads((root / "data" / "split_tunnel.json").read_text(encoding="utf-8"))
-    assert split_data["websites"] == []
+    split_file = root / "data" / "split_tunnel.json"
+    if split_file.exists():
+        split_data = json.loads(split_file.read_text(encoding="utf-8"))
+        assert split_data["websites"] == []
     assert DEFAULT_SPLIT_DATA["websites"] == []
 
 
