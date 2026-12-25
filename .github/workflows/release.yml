@@ -269,7 +269,14 @@ jobs:
           set -euo pipefail
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleRelease
-          cp app/build/outputs/apk/release/app-release.apk "ModBoxVPN-android-${VERSION}.apk"
+          APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
+            echo "No release APK found in app/build/outputs/apk/release/" >&2
+            ls -la app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+          echo "Found release APK: $APK_SRC"
+          cp "$APK_SRC" "ModBoxVPN-android-${VERSION}.apk"
 
       - name: Verify APK signature and targetSdkVersion
         shell: bash
