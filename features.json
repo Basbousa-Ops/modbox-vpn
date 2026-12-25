@@ -1,6 +1,6 @@
 {
   "app_name": "ModBox VPN",
-  "version": "1.3.12",
+  "version": "1.3.13",
   "description": "Clean-room sing-box VPN client with built-in features and in-app self-updater.",
   "modules": [
     {

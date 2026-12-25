@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_CONSOLE = 0x00000010
-DEFAULT_REALITY_ALT_PORT = 2053
+DEFAULT_REALITY_ALT_PORT: int | None = None
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -584,8 +584,8 @@ class SingboxRunner:
         engine: dict[str, Any],
         all_profiles: list[dict[str, Any]],
     ) -> tuple[dict[str, Any], int] | None:
-        """Return (cloned_fallback_profile, alt_port) for VLESS Reality on port 443, else None."""
-        if engine.get("reality_failover_enabled") is False:
+        """Return (cloned_fallback_profile, alt_port) for VLESS Reality on port 443 when explicitly enabled, else None."""
+        if engine.get("reality_failover_enabled") is not True:
             return None
         if not self._is_vless_reality_profile(profile):
             return None
@@ -621,7 +621,7 @@ class SingboxRunner:
                         alt_port = sib_port
                         break
 
-        # 3. Engine settings override or default (2053)
+        # 3. Explicit engine settings override (never implicit port 2053)
         if alt_port is None:
             raw_eng = engine.get("reality_alt_port")
             if raw_eng is not None:
@@ -629,10 +629,8 @@ class SingboxRunner:
                     alt_port = int(raw_eng)
                 except (TypeError, ValueError):
                     alt_port = DEFAULT_REALITY_ALT_PORT
-            else:
-                alt_port = DEFAULT_REALITY_ALT_PORT
 
-        if not alt_port or alt_port == 443:
+        if not alt_port or alt_port <= 0 or alt_port == 443:
             return None
 
         cloned = json.loads(json.dumps(profile))

@@ -45,6 +45,7 @@ DEFAULT_ENGINE_SETTINGS: dict[str, Any] = {
     "vless_reality_xudp": True,
     "protocol_sniffer": True,
     "sniff_override_destination": False,
+    "reality_failover_enabled": False,
 }
 
 DEFAULT_UI_SETTINGS: dict[str, Any] = {

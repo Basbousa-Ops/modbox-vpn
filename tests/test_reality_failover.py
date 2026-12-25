@@ -100,7 +100,13 @@ def _wait_until(predicate, timeout: float = 3.0, step: float = 0.02) -> bool:
     return bool(predicate())
 
 
-def _setup_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def _setup_runner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    enable_failover: bool = True,
+    reality_alt_port: int | None = 2053,
+):
     base_dir = tmp_path / "app"
     data_dir = tmp_path / "data"
     (base_dir / "bin").mkdir(parents=True)
@@ -114,6 +120,9 @@ def _setup_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     engine["tun_enabled"] = False
     engine["health_check_interval"] = 0.03
     engine["failover_probe_interval"] = 0.03
+    if enable_failover:
+        engine["reality_failover_enabled"] = True
+        engine["reality_alt_port"] = reality_alt_port
     settings["engine"] = engine
     ctx.settings_store.save(settings)
 
@@ -163,6 +172,24 @@ def _setup_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(runner, "_wait_until_ready", lambda proc, *_a, **_kw: proc.poll() is None)
 
     return runner, registry, spawned_ports, spawned_procs
+
+
+def test_default_settings_disable_reality_failover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    assert DEFAULT_ENGINE_SETTINGS["reality_failover_enabled"] is False
+    runner, _registry, spawned_ports, _procs = _setup_runner(
+        tmp_path, monkeypatch, enable_failover=False
+    )
+    profile = _vless_reality_profile(port=443)
+    monkeypatch.setattr(
+        runner,
+        "_verify_tunnel_connectivity",
+        lambda *_a, **_kw: (False, "port 443 timed out"),
+    )
+
+    res = runner.connect(profile)
+    assert res["ok"] is False
+    assert spawned_ports == [443]
+    assert runner.get_status()["connected"] is False
 
 
 def test_connect_time_failover_443_to_2053(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

@@ -1,0 +1,437 @@
+name: Build and Release ModBox VPN
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 1.3.13)'
+        required: true
+        type: string
+      notes:
+        description: 'Release notes (optional)'
+        required: false
+        type: string
+        default: ''
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows
+    runs-on: windows-latest
+    steps:
+      - name: Checkout modbox-vpn
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        shell: pwsh
+        run: |
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            $ver = '${{ inputs.version }}'.Trim().TrimStart('v')
+          } else {
+            $ver = '${{ github.ref_name }}'.Trim().TrimStart('v')
+          }
+          if (-not $ver) { throw 'Could not resolve release version.' }
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Resolved VERSION=$ver"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Create .venv and install dependencies
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\pip.exe install -r requirements.txt pyinstaller
+
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $isccCandidates = @(
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          )
+          $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            Write-Host 'Inno Setup 6 not found, installing via Chocolatey...'
+            choco install innosetup -y --no-progress
+          } else {
+            Write-Host "Found Inno Setup 6 at $iscc"
+          }
+
+      - name: Fetch and verify bundled Windows binaries
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          @'
+          import hashlib
+          import io
+          import json
+          import os
+          import pathlib
+          import urllib.request
+          import zipfile
+
+          BIN_DIR = pathlib.Path('bin')
+          BIN_DIR.mkdir(parents=True, exist_ok=True)
+
+          HEADERS = {'User-Agent': 'modbox-vpn-ci'}
+          gh_token = os.environ.get('GH_TOKEN', '').strip()
+          if gh_token:
+              HEADERS['Authorization'] = f'Bearer {gh_token}'
+
+          def fetch_bytes(url: str, use_auth: bool = False) -> bytes:
+              hdrs = HEADERS if use_auth else {'User-Agent': 'modbox-vpn-ci'}
+              req = urllib.request.Request(url, headers=hdrs)
+              with urllib.request.urlopen(req, timeout=120) as resp:
+                  return resp.read()
+
+          def sha256_hex(data: bytes) -> str:
+              return hashlib.sha256(data).hexdigest().lower()
+
+          def parse_checksum_for_name(text: str, filename: str):
+              for line in text.splitlines():
+                  parts = line.strip().split()
+                  if len(parts) >= 2 and parts[-1].lstrip('*') == filename:
+                      return parts[0].lower()
+              return None
+
+          def verify_github_asset(release: dict, asset: dict, data: bytes) -> None:
+              actual = sha256_hex(data)
+              digest = (asset.get('digest') or '').strip().lower()
+              if digest.startswith('sha256:'):
+                  expected = digest.split(':', 1)[1]
+                  if actual != expected:
+                      raise RuntimeError(f"SHA-256 mismatch for {asset['name']}: expected {expected}, got {actual}")
+                  print(f"Verified {asset['name']} via GitHub digest ({actual[:12]}...)")
+                  return
+              for cand in release.get('assets', []):
+                  cname = cand['name'].lower()
+                  if 'checksum' in cname or cname.endswith('.sha256') or cname.endswith('sha256sums'):
+                      ctext = fetch_bytes(cand['browser_download_url']).decode('utf-8', errors='replace')
+                      expected = parse_checksum_for_name(ctext, asset['name'])
+                      if expected:
+                          if actual != expected:
+                              raise RuntimeError(f"SHA-256 mismatch for {asset['name']}: expected {expected}, got {actual}")
+                          print(f"Verified {asset['name']} via {cand['name']} ({actual[:12]}...)")
+                          return
+              print(f"Warning: no checksum metadata found for {asset['name']} (actual={actual[:12]}...)")
+
+          def extract_file_from_zip(data: bytes, target_name: str, out_path: pathlib.Path) -> bytes:
+              with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                  for info in zf.infolist():
+                      if not info.is_dir() and pathlib.PurePosixPath(info.filename).name.lower() == target_name.lower():
+                          content = zf.read(info)
+                          out_path.write_bytes(content)
+                          return content
+              raise RuntimeError(f'{target_name} not found inside zip archive')
+
+          # 1. sing-box v1.14.11 (windows-amd64, non-legacy)
+          sb_rel = json.loads(fetch_bytes('https://api.github.com/repos/SagerNet/sing-box/releases/tags/v1.14.11', use_auth=True))
+          sb_asset = next(
+              a for a in sb_rel['assets']
+              if 'windows-amd64' in a['name'].lower()
+              and 'legacy' not in a['name'].lower()
+              and a['name'].lower().endswith('.zip')
+          )
+          sb_zip = fetch_bytes(sb_asset['browser_download_url'])
+          verify_github_asset(sb_rel, sb_asset, sb_zip)
+          extract_file_from_zip(sb_zip, 'sing-box.exe', BIN_DIR / 'sing-box.exe')
+          print('Installed bin/sing-box.exe')
+
+          # 2. usque v5.0.0 (windows amd64)
+          usque_rel = json.loads(fetch_bytes('https://api.github.com/repos/Diniboy1123/usque/releases/tags/v5.0.0', use_auth=True))
+          usque_asset = next(
+              a for a in usque_rel['assets']
+              if 'windows' in a['name'].lower()
+              and 'amd64' in a['name'].lower()
+              and a['name'].lower().endswith('.zip')
+          )
+          usque_zip = fetch_bytes(usque_asset['browser_download_url'])
+          verify_github_asset(usque_rel, usque_asset, usque_zip)
+          extract_file_from_zip(usque_zip, 'usque.exe', BIN_DIR / 'usque.exe')
+          print('Installed bin/usque.exe')
+
+          # 3. wintun 0.14.1 (amd64/wintun.dll)
+          WINTUN_EXPECTED_SHA256 = 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce'
+          wintun_zip = fetch_bytes('https://www.wintun.net/builds/wintun-0.14.1.zip')
+          with zipfile.ZipFile(io.BytesIO(wintun_zip)) as zf:
+              wintun_bytes = zf.read('wintun/bin/amd64/wintun.dll')
+          wintun_actual = sha256_hex(wintun_bytes)
+          if wintun_actual != WINTUN_EXPECTED_SHA256:
+              raise RuntimeError(f'wintun.dll SHA-256 mismatch: expected {WINTUN_EXPECTED_SHA256}, got {wintun_actual}')
+          (BIN_DIR / 'wintun.dll').write_bytes(wintun_bytes)
+          print(f'Installed and verified bin/wintun.dll ({wintun_actual[:12]}...)')
+          '@ | .\.venv\Scripts\python.exe -
+
+      - name: Build Windows installer and update bundle
+        shell: pwsh
+        env:
+          MODBOX_LOG_INGEST_URL: ${{ secrets.MODBOX_LOG_INGEST_URL }}
+          MODBOX_LOG_INGEST_KEY: ${{ secrets.MODBOX_LOG_INGEST_KEY }}
+        run: |
+          .\build_installer.ps1
+
+      - name: Verify Windows release outputs
+        shell: pwsh
+        run: |
+          $setup = "dist\ModBoxVPN-Setup-$env:VERSION.exe"
+          $zip = "dist\ModBoxVPN-win64-$env:VERSION.zip"
+          if (-not (Test-Path $setup)) { throw "Missing expected setup exe: $setup" }
+          if (-not (Test-Path $zip)) { throw "Missing expected update zip: $zip" }
+          Get-Item $setup, $zip | Format-Table Name, Length
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            dist/ModBoxVPN-Setup-${{ env.VERSION }}.exe
+            dist/ModBoxVPN-win64-${{ env.VERSION }}.zip
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android
+    runs-on: ubuntu-latest
+    outputs:
+      version_code: ${{ steps.meta.outputs.version_code }}
+    steps:
+      - name: Checkout modbox-vpn-android
+        uses: actions/checkout@v4
+        with:
+          repository: Basbousa-Ops/modbox-vpn-android
+          ref: main
+
+      - name: Resolve release version and versionCode
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${{ github.ref_name }}"
+          fi
+          VER="${VER#v}"
+          if [ -z "$VER" ]; then
+            echo "Could not resolve release version." >&2
+            exit 1
+          fi
+          echo "VERSION=$VER" >> "$GITHUB_ENV"
+          VERSION_CODE=$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          if [ -z "$VERSION_CODE" ]; then
+            echo "Could not extract versionCode from app/build.gradle.kts" >&2
+            exit 1
+          fi
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "Resolved VERSION=$VER, version_code=$VERSION_CODE"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configure Android signing and BuildConfig
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          MODBOX_LOG_INGEST_URL: ${{ secrets.MODBOX_LOG_INGEST_URL }}
+          MODBOX_LOG_INGEST_KEY: ${{ secrets.MODBOX_LOG_INGEST_KEY }}
+        run: |
+          set -euo pipefail
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > modbox-release.jks
+          INGEST_URL="${MODBOX_LOG_INGEST_URL:-https://elhadary.cfd/modbox-logs/api/v1/logs}"
+          cat > keystore.properties <<EOF
+          storeFile=modbox-release.jks
+          storePassword=${ANDROID_KEYSTORE_PASSWORD}
+          keyAlias=${ANDROID_KEY_ALIAS}
+          keyPassword=${ANDROID_KEY_PASSWORD}
+          logIngestUrl=${INGEST_URL}
+          logIngestKey=${MODBOX_LOG_INGEST_KEY}
+          EOF
+
+      - name: Run unit tests and build release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk "ModBoxVPN-android-${VERSION}.apk"
+
+      - name: Verify APK signature and targetSdkVersion
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="ModBoxVPN-android-${VERSION}.apk"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS_DIR=$(ls -d "${SDK_ROOT}/build-tools/"* | sort -V | tail -n 1)
+          echo "Using build-tools: $BUILD_TOOLS_DIR"
+
+          CERT_OUT=$("${BUILD_TOOLS_DIR}/apksigner" verify --print-certs "$APK")
+          echo "$CERT_OUT"
+          ACTUAL_SHA=$(echo "$CERT_OUT" | grep -i 'certificate SHA-256 digest:' | head -n 1 | awk '{print tolower($NF)}')
+          EXPECTED_SHA="de447897d08a203dba70fa604a17fc1a578950050acf530582424b2d7c4972cc"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "APK signature SHA-256 mismatch: expected $EXPECTED_SHA, got $ACTUAL_SHA" >&2
+            exit 1
+          fi
+          echo "Verified APK signature SHA-256: $ACTUAL_SHA"
+
+          BADGING=$("${BUILD_TOOLS_DIR}/aapt2" dump badging "$APK")
+          TARGET_SDK=$(echo "$BADGING" | grep -oE "targetSdkVersion:'[0-9]+'" | head -n 1 | grep -oE '[0-9]+')
+          if [ "$TARGET_SDK" != "35" ]; then
+            echo "targetSdkVersion mismatch: expected 35, got $TARGET_SDK" >&2
+            exit 1
+          fi
+          echo "Verified targetSdkVersion=$TARGET_SDK"
+
+      - name: Clean up signing secrets
+        if: always()
+        shell: bash
+        run: rm -f modbox-release.jks keystore.properties
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-artifacts
+          path: ModBoxVPN-android-${{ env.VERSION }}.apk
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-android]
+    steps:
+      - name: Resolve release version and notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${{ github.ref_name }}"
+          fi
+          VER="${VER#v}"
+          echo "VERSION=$VER" >> "$GITHUB_ENV"
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-artifacts
+          path: release-assets
+
+      - name: Download Android artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-artifacts
+          path: release-assets
+
+      - name: Generate manifests and SHA256SUMS.txt
+        shell: bash
+        env:
+          VERSION_CODE: ${{ needs.build-android.outputs.version_code }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+
+          ver = os.environ['VERSION']
+          version_code = int(os.environ['VERSION_CODE'])
+          notes = (os.environ.get('INPUT_NOTES') or '').strip() or f'ModBox VPN v{ver}'
+          base_url = f'https://github.com/Basbousa-Ops/modbox-vpn/releases/download/v{ver}'
+
+          assets_dir = pathlib.Path('release-assets')
+          zip_name = f'ModBoxVPN-win64-{ver}.zip'
+          exe_name = f'ModBoxVPN-Setup-{ver}.exe'
+          apk_name = f'ModBoxVPN-android-{ver}.apk'
+
+          def file_info(name: str):
+              p = assets_dir / name
+              if not p.is_file():
+                  raise FileNotFoundError(f'Missing release asset: {p}')
+              h = hashlib.sha256()
+              with p.open('rb') as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b''):
+                      h.update(chunk)
+              return h.hexdigest().lower(), p.stat().st_size
+
+          zip_sha, zip_size = file_info(zip_name)
+          exe_sha, exe_size = file_info(exe_name)
+          apk_sha, apk_size = file_info(apk_name)
+
+          manifest_win = {
+              'platform': 'windows',
+              'version': ver,
+              'filename': zip_name,
+              'url': f'{base_url}/{zip_name}',
+              'sha256': zip_sha,
+              'size': zip_size,
+              'notes': notes,
+              'installer_url': f'{base_url}/{exe_name}',
+              'installer_sha256': exe_sha,
+          }
+          (assets_dir / 'manifest.json').write_text(json.dumps(manifest_win, indent=2) + '\n', encoding='utf-8')
+
+          manifest_android = {
+              'platform': 'android',
+              'version': ver,
+              'filename': apk_name,
+              'url': f'{base_url}/{apk_name}',
+              'sha256': apk_sha,
+              'size': apk_size,
+              'notes': notes,
+              'version_code': version_code,
+          }
+          (assets_dir / 'manifest-android.json').write_text(json.dumps(manifest_android, indent=2) + '\n', encoding='utf-8')
+
+          sums = (
+              f'{zip_sha}  {zip_name}\n'
+              f'{exe_sha}  {exe_name}\n'
+              f'{apk_sha}  {apk_name}\n'
+          )
+          (assets_dir / 'SHA256SUMS.txt').write_text(sums, encoding='utf-8')
+          print('Generated manifest.json, manifest-android.json, and SHA256SUMS.txt')
+          PY
+          ls -la release-assets
+
+      - name: Publish or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          TITLE="ModBox VPN v${VERSION}"
+          NOTES="${INPUT_NOTES:-ModBox VPN v${VERSION}}"
+          ASSETS=(
+            "release-assets/ModBoxVPN-Setup-${VERSION}.exe"
+            "release-assets/ModBoxVPN-win64-${VERSION}.zip"
+            "release-assets/ModBoxVPN-android-${VERSION}.apk"
+            "release-assets/manifest.json"
+            "release-assets/manifest-android.json"
+            "release-assets/SHA256SUMS.txt"
+          )
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "$TAG" --repo "${GITHUB_REPOSITORY}" --title "$TITLE" --notes "$NOTES" --draft=false --prerelease=false
+          else
+            gh release create "$TAG" "${ASSETS[@]}" --repo "${GITHUB_REPOSITORY}" --title "$TITLE" --notes "$NOTES"
+          fi

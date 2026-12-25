@@ -123,6 +123,67 @@ def test_validate_config_timeout_logs_warning_and_proceeds(
     assert any(level == "WARN" and "timed out" in text.lower() for level, text in logs)
 
 
+def test_validate_config_nonzero_returncode_returns_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, _logs, fake_bin = _make_runner(tmp_path)
+    monkeypatch.setattr(runner, "find_core_binary", lambda: fake_bin)
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="invalid outbound config")
+
+    monkeypatch.setattr(sr.subprocess, "run", fake_run)
+
+    ok, msg = runner.validate_config({"log": {"level": "info"}})
+    assert ok is False
+    assert "invalid outbound config" in msg
+
+
+def test_start_and_verify_instance_default_calls_validate_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, _logs, fake_bin = _make_runner(tmp_path, tun_enabled=False)
+    validate_called = False
+
+    def fake_validate(_config: dict[str, Any]) -> tuple[bool, str]:
+        nonlocal validate_called
+        validate_called = True
+        return True, "ok"
+
+    fake_proc = _FakeProc()
+    monkeypatch.setattr(runner, "validate_config", fake_validate)
+    monkeypatch.setattr(sr, "build_singbox_config", lambda **_kwargs: {"log": {"level": "info"}})
+    monkeypatch.setattr(runner, "_spawn_core", lambda _core, _payload: fake_proc)
+    monkeypatch.setattr(runner, "_wait_until_ready", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(runner, "_verify_tunnel_connectivity", lambda *_args, **_kwargs: (True, ""))
+
+    engine = dict(DEFAULT_ENGINE_SETTINGS, tun_enabled=False)
+    ok, proc, cfg, err = runner._start_and_verify_instance(
+        core=fake_bin,
+        target_profile=_sample_profile(443),
+        engine=engine,
+        runtime={"tun_enabled": False, "tun_interface_name": "ModBoxVPN"},
+        config_inputs={},
+        ssh_relay_port=None,
+        masque_relay_port=None,
+        clash_secret="secret",
+        resolved_ips=["203.0.113.10"],
+        resolved_host_map={},
+        resolved_direct_dns="udp://1.1.1.1",
+        all_profiles=[],
+        extra_ssh_relay_ports={},
+        extra_masque_relay_ports={},
+        mixed_port=10808,
+        clash_port=9090,
+    )
+
+    assert validate_called is True
+    assert ok is True
+    assert proc is fake_proc
+    assert cfg == {"log": {"level": "info"}}
+    assert err == ""
+
+
 def test_start_and_verify_instance_skip_validation_skips_validate_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -12,6 +12,7 @@ __pycache__/
 build/
 dist/
 *.spec
+!installer/modbox.spec
 *.exe
 *.zip
 *.msi
