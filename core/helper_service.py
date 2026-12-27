@@ -19,10 +19,12 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
@@ -52,6 +54,91 @@ REJECTED_SIDS = frozenset({
 
 CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_CONSOLE = 0x00000010
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text or "").strip()
+
+
+def _extract_tun_interface_names(config: dict[str, Any] | None) -> list[str]:
+    names: list[str] = []
+    if isinstance(config, dict):
+        for inb in config.get("inbounds") or []:
+            if isinstance(inb, dict) and inb.get("type") == "tun":
+                iface = str(inb.get("interface_name") or "").strip()
+                if iface and iface not in names:
+                    names.append(iface)
+    if "ModBoxVPN" not in names:
+        names.append("ModBoxVPN")
+    return names
+
+
+def _parse_pnputil_disconnected_devices(output: str) -> list[dict[str, str]]:
+    devices: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            if current:
+                devices.append(current)
+                current = {}
+            continue
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        k_low = key.strip().lower()
+        v_str = val.strip()
+        if k_low == "instance id":
+            if current:
+                devices.append(current)
+                current = {}
+            current["instance_id"] = v_str
+        elif k_low == "device description":
+            current["description"] = v_str
+        elif k_low == "status":
+            current["status"] = v_str
+    if current:
+        devices.append(current)
+    return devices
+
+
+def _is_target_wintun_device(dev: dict[str, str], target_names: list[str]) -> bool:
+    inst_id = str(dev.get("instance_id") or "").strip()
+    if not inst_id.lower().startswith("swd\\wintun\\"):
+        return False
+    status_low = str(dev.get("status") or "").strip().lower()
+    if status_low not in ("disconnected", "unknown"):
+        return False
+    desc_low = str(dev.get("description") or "").strip().lower()
+    if not desc_low:
+        return False
+    for raw_name in target_names:
+        t = str(raw_name or "").strip().lower()
+        if not t:
+            continue
+        if (
+            desc_low == t
+            or desc_low == f"{t} tunnel"
+            or desc_low.startswith(f"{t} ")
+            or desc_low.startswith(f"{t}-")
+        ):
+            return True
+    return False
+
+
+def _extract_last_error(logs: list[str], exit_code: int | None) -> str | None:
+    cleaned = [_strip_ansi(ln) for ln in logs if ln]
+    for ln in reversed(cleaned):
+        upper = ln.upper()
+        if "FATAL" in upper or "ERROR" in upper:
+            return ln
+    for ln in reversed(cleaned):
+        if "WARN" in ln.upper():
+            return ln
+    if exit_code not in (None, 0):
+        return f"sing-box exited (code {exit_code})."
+    return None
 
 
 def get_helper_runtime_dir() -> Path:
@@ -270,7 +357,11 @@ class HelperCoreManager:
         self.base_dir = Path(base_dir).resolve()
         self.runtime_dir = Path(runtime_dir) if runtime_dir is not None else get_helper_runtime_dir()
         self._lock = threading.RLock()
+        self._log_lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
+        self._reader_thread: threading.Thread | None = None
+        self._recent_logs: deque[str] = deque(maxlen=80)
+        self._last_exit_code: int | None = None
         self._caller_pid: int | None = None
         self._tun_active: bool = False
         self._wfp_session: Any = None
@@ -296,6 +387,173 @@ class HelperCoreManager:
         )
         self._watchdog_thread.start()
 
+    def _read_proc_output(self, proc: subprocess.Popen[bytes]) -> None:
+        stdout = getattr(proc, "stdout", None)
+        if stdout is None:
+            return
+        try:
+            for raw_line in iter(stdout.readline, b""):
+                if not raw_line:
+                    break
+                text = raw_line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    with self._log_lock:
+                        self._recent_logs.append(text)
+        except Exception:
+            pass
+        finally:
+            try:
+                stdout.close()
+            except Exception:
+                pass
+
+    def _cleanup_orphaned_singbox_processes(self) -> list[int]:
+        """Terminate orphaned ModBox sing-box.exe processes (never usque.exe)."""
+        if os.name != "nt":
+            return []
+        killed: list[int] = []
+        bin_dirs: set[Path] = {
+            (self.base_dir / "bin").resolve(),
+            (self.runtime_dir.parent / "bin").resolve(),
+        }
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            bin_dirs.add((Path(local_app) / "ModBox VPN" / "bin").resolve())
+        bin_dir_strs = {str(p).lower() for p in bin_dirs}
+
+        skip_pids: set[int] = {os.getpid()}
+        if self._proc is not None:
+            try:
+                if self._proc.poll() is None and self._proc.pid:
+                    skip_pids.add(int(self._proc.pid))
+            except Exception:
+                pass
+
+        psutil_used = False
+        try:
+            import psutil
+
+            psutil_used = True
+            for p in psutil.process_iter(["pid", "name", "exe"]):
+                try:
+                    pid = int(p.info.get("pid") or 0)
+                    if not pid or pid in skip_pids:
+                        continue
+                    pname = str(p.info.get("name") or "").strip().lower()
+                    if pname != "sing-box.exe":
+                        continue
+                    pexe = str(p.info.get("exe") or "").strip()
+                    if not pexe or str(Path(pexe).resolve().parent).lower() not in bin_dir_strs:
+                        continue
+                    try:
+                        p.terminate()
+                        p.wait(timeout=1.5)
+                    except psutil.TimeoutExpired:
+                        try:
+                            p.kill()
+                            p.wait(timeout=1.0)
+                        except Exception:
+                            pass
+                    except Exception:
+                        try:
+                            subprocess.run(
+                                ["taskkill", "/F", "/PID", str(pid)],
+                                capture_output=True,
+                                timeout=3.0,
+                                creationflags=CREATE_NO_WINDOW,
+                            )
+                        except Exception:
+                            pass
+                    killed.append(pid)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+                except Exception:
+                    continue
+        except Exception:
+            psutil_used = False
+
+        if not psutil_used:
+            try:
+                ps_cmd = (
+                    "Get-CimInstance Win32_Process -Filter \"Name='sing-box.exe'\" "
+                    "-ErrorAction SilentlyContinue | Select-Object ProcessId, ExecutablePath | ConvertTo-Json -Compress"
+                )
+                res = subprocess.run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.5,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                raw = (res.stdout or "").strip()
+                if raw:
+                    items = json.loads(raw)
+                    if isinstance(items, dict):
+                        items = [items]
+                    for item in items or []:
+                        pid = int(item.get("ProcessId") or 0)
+                        exe_path = str(item.get("ExecutablePath") or "").strip()
+                        if not pid or pid in skip_pids or not exe_path:
+                            continue
+                        if str(Path(exe_path).resolve().parent).lower() in bin_dir_strs:
+                            try:
+                                subprocess.run(
+                                    ["taskkill", "/F", "/PID", str(pid)],
+                                    capture_output=True,
+                                    timeout=3.0,
+                                    creationflags=CREATE_NO_WINDOW,
+                                )
+                                killed.append(pid)
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+        return killed
+
+    def _cleanup_ghost_wintun_adapters(self, interface_names: list[str] | None = None) -> bool:
+        """Best-effort removal of disconnected ModBox SWD\\Wintun\\* ghost devices via pnputil."""
+        if os.name != "nt":
+            return False
+        targets: list[str] = []
+        for candidate in [*(interface_names or []), "ModBoxVPN"]:
+            c = str(candidate or "").strip()
+            if c and c not in targets:
+                targets.append(c)
+
+        cleaned = False
+        deadline = time.monotonic() + 4.0
+        try:
+            res = subprocess.run(
+                ["pnputil", "/enum-devices", "/class", "Net", "/disconnected"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if res.returncode == 0 and res.stdout:
+                for dev in _parse_pnputil_disconnected_devices(res.stdout):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.2:
+                        break
+                    if not _is_target_wintun_device(dev, targets):
+                        continue
+                    inst_id = dev["instance_id"]
+                    try:
+                        rm_res = subprocess.run(
+                            ["pnputil", "/remove-device", inst_id],
+                            capture_output=True,
+                            text=True,
+                            timeout=min(3.0, rem),
+                            creationflags=CREATE_NO_WINDOW,
+                        )
+                        if rm_res.returncode == 0:
+                            cleaned = True
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        return cleaned
+
     def _watchdog_loop(self) -> None:
         while not self._watchdog_stop.wait(1.0):
             with self._lock:
@@ -304,7 +562,8 @@ class HelperCoreManager:
                 wfp_armed = self._wfp_armed
                 if proc is None and not wfp_armed:
                     return
-                proc_dead = proc is not None and proc.poll() is not None
+                proc_rc = proc.poll() if proc is not None else None
+                proc_dead = proc is not None and proc_rc is not None
                 caller_dead = caller_pid is not None and not _is_pid_alive(caller_pid)
                 if proc_dead or caller_dead:
                     # Crash-safe teardown: immediately disarm dynamic WFP session
@@ -317,7 +576,16 @@ class HelperCoreManager:
                     # If UI died while kill-switch or TUN was active, stop sing-box cleanly
                     if caller_dead and proc is not None and proc.poll() is None:
                         self._stop_proc_locked()
-                    if proc_dead:
+                    elif proc_dead:
+                        self._last_exit_code = proc_rc
+                        reader = self._reader_thread
+                        self._reader_thread = None
+                        if reader is not None and reader is not threading.current_thread():
+                            if getattr(proc, "stdout", None) is not None or reader.is_alive():
+                                try:
+                                    reader.join(timeout=0.3)
+                                except Exception:
+                                    pass
                         self._proc = None
                         self._tun_active = False
                     if caller_dead:
@@ -325,23 +593,45 @@ class HelperCoreManager:
 
     def _stop_proc_locked(self) -> None:
         proc = self._proc
+        reader = self._reader_thread
         self._proc = None
         self._tun_active = False
-        if proc is None or proc.poll() is not None:
+        self._reader_thread = None
+        if proc is None:
             return
-        try:
-            from core.singbox_runner import _graceful_stop_process
-
-            _graceful_stop_process(proc, timeout=3.5)
-        except Exception:
+        if proc.poll() is None:
             try:
-                proc.terminate()
-                proc.wait(timeout=3.0)
+                from core.singbox_runner import _graceful_stop_process
+
+                _graceful_stop_process(proc, timeout=3.5)
             except Exception:
+                pass
+            if proc.poll() is None:
                 try:
-                    proc.kill()
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+        try:
+            self._last_exit_code = proc.poll()
+        except Exception:
+            pass
+        if reader is not None and reader is not threading.current_thread():
+            if getattr(proc, "stdout", None) is not None or reader.is_alive():
+                try:
+                    reader.join(timeout=0.5)
                 except Exception:
                     pass
+        stdout = getattr(proc, "stdout", None)
+        if stdout is not None:
+            try:
+                stdout.close()
+            except Exception:
+                pass
 
     def handle_request(self, req: dict[str, Any], caller_pid: int) -> dict[str, Any]:
         if not isinstance(req, dict):
@@ -355,14 +645,31 @@ class HelperCoreManager:
 
         if cmd == "status":
             with self._lock:
-                running = self._proc is not None and self._proc.poll() is None
+                proc = self._proc
+                rc = proc.poll() if proc is not None else None
+                running = proc is not None and rc is None
+                if proc is not None and rc is not None:
+                    self._last_exit_code = rc
+                    reader = self._reader_thread
+                    if reader is not None and reader is not threading.current_thread():
+                        if getattr(proc, "stdout", None) is not None or reader.is_alive():
+                            try:
+                                reader.join(timeout=0.3)
+                            except Exception:
+                                pass
+                with self._log_lock:
+                    logs = list(self._recent_logs)
+                last_err = None if running else _extract_last_error(logs, self._last_exit_code)
                 return {
                     "ok": True,
                     "version": HELPER_VERSION,
                     "running": running,
-                    "pid": self._proc.pid if running and self._proc else None,
+                    "pid": proc.pid if running and proc else None,
                     "tun": bool(self._tun_active and running),
                     "kill_switch_armed": bool(self._wfp_armed),
+                    "recent_logs": logs,
+                    "last_exit_code": self._last_exit_code,
+                    "last_error": last_err,
                 }
 
         if cmd == "start_core":
@@ -379,9 +686,15 @@ class HelperCoreManager:
 
             with self._lock:
                 self._stop_proc_locked()
+                with self._log_lock:
+                    self._recent_logs.clear()
+                self._last_exit_code = None
+                self._cleanup_orphaned_singbox_processes()
+                if req.get("cleanup_wintun"):
+                    self._cleanup_ghost_wintun_adapters(_extract_tun_interface_names(config))
                 kwargs: dict[str, Any] = {
-                    "stdout": subprocess.DEVNULL,
-                    "stderr": subprocess.DEVNULL,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.STDOUT,
                     "cwd": str(core_path.parent),
                 }
                 if os.name == "nt":
@@ -397,6 +710,17 @@ class HelperCoreManager:
                 self._proc = proc
                 self._caller_pid = caller_pid
                 self._tun_active = bool(req.get("tun", True))
+                if getattr(proc, "stdout", None) is not None:
+                    reader = threading.Thread(
+                        target=self._read_proc_output,
+                        args=(proc,),
+                        daemon=True,
+                        name="modbox-helper-logs",
+                    )
+                    self._reader_thread = reader
+                    reader.start()
+                else:
+                    self._reader_thread = None
                 self._start_watchdog_locked()
                 return {"ok": True, "pid": proc.pid, "config_path": str(cfg_path)}
 
@@ -659,8 +983,17 @@ class HelperClient:
         res = self.ping()
         return bool(res.get("ok") and res.get("elevated"))
 
-    def start_core(self, config: dict[str, Any], *, tun: bool = True) -> dict[str, Any]:
-        return self.request({"cmd": "start_core", "config": config, "tun": bool(tun)})
+    def start_core(
+        self,
+        config: dict[str, Any],
+        *,
+        tun: bool = True,
+        cleanup_wintun: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"cmd": "start_core", "config": config, "tun": bool(tun)}
+        if cleanup_wintun:
+            payload["cleanup_wintun"] = True
+        return self.request(payload)
 
     def stop_core(self) -> dict[str, Any]:
         return self.request({"cmd": "stop_core"})

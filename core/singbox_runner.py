@@ -38,10 +38,113 @@ CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_CONSOLE = 0x00000010
 DEFAULT_REALITY_ALT_PORT: int | None = None
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_WINTUN_BUSY_NEEDLES = (
+    "already exists",
+    "element not found",
+    "open existing adapter",
+    "configure tun interface",
+    "create adapter",
+    "open interface take too much time",
+    "did not become ready",
+)
 
 
 def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text or "").strip()
+
+
+def _is_wintun_busy_error(err_text: str, startup_lines: list[str] | None = None) -> bool:
+    """Return True if startup logs or error text indicate a Wintun ghost/busy adapter failure."""
+    parts = [_strip_ansi(err_text or "")]
+    if startup_lines:
+        parts.extend(_strip_ansi(str(ln or "")) for ln in startup_lines)
+    combined = "\n".join(p for p in parts if p).lower()
+    if not combined:
+        return False
+    return any(needle in combined for needle in _WINTUN_BUSY_NEEDLES)
+
+
+def _rotate_tun_interface_name(base_name: str, attempt: int) -> str:
+    """Return a Windows-safe <=15-char TUN interface name, rotating on retry attempt >= 1."""
+    raw = (base_name or "").strip()
+    clean_base = raw if raw else "ModBoxVPN"
+    if attempt <= 0:
+        return clean_base
+    suffix = f"-{attempt + 1}"
+    sanitized = re.sub(r"[^A-Za-z0-9_-]", "", clean_base) or "ModBoxVPN"
+    max_prefix = max(1, 15 - len(suffix))
+    prefix = sanitized[:max_prefix].rstrip("-_")
+    if not prefix:
+        prefix = "ModBoxVPN"[:max_prefix]
+    return f"{prefix}{suffix}"
+
+
+def _apply_tun_interface_name(
+    config: dict[str, Any],
+    runtime: dict[str, Any],
+    interface_name: str,
+) -> dict[str, Any]:
+    """Update runtime['tun_interface_name'] and every TUN inbound's interface_name in config."""
+    runtime["tun_interface_name"] = interface_name
+    for inb in config.get("inbounds") or []:
+        if isinstance(inb, dict) and inb.get("type") == "tun":
+            inb["interface_name"] = interface_name
+    return config
+
+
+def _parse_pnputil_disconnected_devices(output: str) -> list[dict[str, str]]:
+    """Parse `pnputil /enum-devices /class Net /disconnected` output into device dicts."""
+    devices: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            if current:
+                devices.append(current)
+                current = {}
+            continue
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        k_low = key.strip().lower()
+        v_str = val.strip()
+        if k_low == "instance id":
+            if current:
+                devices.append(current)
+                current = {}
+            current["instance_id"] = v_str
+        elif k_low == "device description":
+            current["description"] = v_str
+        elif k_low == "status":
+            current["status"] = v_str
+    if current:
+        devices.append(current)
+    return devices
+
+
+def _is_target_wintun_device(dev: dict[str, str], target_names: list[str]) -> bool:
+    """Return True iff device is a disconnected SWD\\Wintun\\* matching one of target_names."""
+    inst_id = str(dev.get("instance_id") or "").strip()
+    if not inst_id.lower().startswith("swd\\wintun\\"):
+        return False
+    status_low = str(dev.get("status") or "").strip().lower()
+    if status_low not in ("disconnected", "unknown"):
+        return False
+    desc_low = str(dev.get("description") or "").strip().lower()
+    if not desc_low:
+        return False
+    for raw_name in target_names:
+        t = str(raw_name or "").strip().lower()
+        if not t:
+            continue
+        if (
+            desc_low == t
+            or desc_low == f"{t} tunnel"
+            or desc_low.startswith(f"{t} ")
+            or desc_low.startswith(f"{t}-")
+        ):
+            return True
+    return False
 
 
 def _parse_core_semver(version_text: str) -> tuple[int, ...]:
@@ -152,7 +255,8 @@ def _graceful_stop_process(proc: subprocess.Popen[bytes], timeout: float = 3.5) 
     """
     if proc.poll() is not None:
         return
-    if os.name == "nt":
+    is_helper_proc = isinstance(proc, _HelperProcAdapter) or getattr(proc, "_helper", None) is not None
+    if os.name == "nt" and not is_helper_proc:
         try:
             if getattr(sys, "frozen", False):
                 cmd = [sys.executable, "--ctrl-break", str(int(proc.pid))]
@@ -175,7 +279,7 @@ def _graceful_stop_process(proc: subprocess.Popen[bytes], timeout: float = 3.5) 
             pass
     try:
         proc.terminate()
-        proc.wait(timeout=3.0)
+        proc.wait(timeout=timeout if is_helper_proc else 3.0)
     except Exception:
         try:
             proc.kill()
@@ -780,30 +884,93 @@ class SingboxRunner:
                 return False, None, None, f"sing-box config validation failed: {check_msg}"
 
         self._last_config = config
-        payload = json.dumps(config).encode("utf-8")
-        max_attempts = 2 if runtime["tun_enabled"] else 1
+        max_attempts = 3 if runtime["tun_enabled"] else 1
         ready_timeout = 20.0 if runtime["tun_enabled"] else 8.0
+        base_tun_name = str(engine.get("tun_interface_name") or "ModBoxVPN").strip() or "ModBoxVPN"
+        if runtime.get("tun_enabled"):
+            _apply_tun_interface_name(config, runtime, base_tun_name)
+            self._last_config = config
+        payload = json.dumps(config).encode("utf-8")
         last_err = ""
         started_proc: Any = None
 
         # When running non-elevated on Windows with TUN enabled, delegate to ModBoxVPNHelper
         if os.name == "nt" and runtime["tun_enabled"] and not _is_windows_admin():
             if self.is_helper_available():
-                self.ctx.emit_log("SYSTEM", "Delegating TUN core launch to ModBoxVPNHelper service...")
-                h_res = self._helper.start_core(config, tun=True)
-                if not h_res.get("ok"):
-                    return False, None, config, str(h_res.get("error") or "Helper failed to start sing-box.")
-                h_proc = _HelperProcAdapter(int(h_res.get("pid") or 0), self._helper)
-                ready = self._wait_until_ready(h_proc, clash_port, clash_secret, timeout=ready_timeout)
-                if not ready or self._stopping_event.is_set():
+                for attempt in range(max_attempts):
+                    if self._stopping_event.is_set():
+                        return False, None, config, "Cancelled during shutdown."
+                    current_tun_name = str(runtime.get("tun_interface_name") or base_tun_name)
+                    if attempt == 0:
+                        self.ctx.emit_log("SYSTEM", "Delegating TUN core launch to ModBoxVPNHelper service...")
+                    h_res = self._helper.start_core(config, tun=True, cleanup_wintun=(attempt > 0))
+                    if not h_res.get("ok"):
+                        last_err = str(h_res.get("error") or "Helper failed to start sing-box.")
+                        if attempt + 1 < max_attempts and _is_wintun_busy_error(last_err):
+                            next_tun_name = _rotate_tun_interface_name(base_tun_name, attempt + 1)
+                            self.ctx.emit_log(
+                                "SYSTEM",
+                                f"Wintun adapter '{current_tun_name}' is busy/ghosted ({last_err}); "
+                                f"cleaning orphaned sing-box processes and rotating TUN interface to '{next_tun_name}' "
+                                f"(attempt {attempt + 2}/{max_attempts})...",
+                            )
+                            self._cleanup_orphaned_singbox_processes()
+                            if self._stopping_event.wait(0.8):
+                                return False, None, config, "Cancelled during shutdown."
+                            _apply_tun_interface_name(config, runtime, next_tun_name)
+                            self._last_config = config
+                            continue
+                        return False, None, config, last_err
+
+                    h_proc = _HelperProcAdapter(int(h_res.get("pid") or 0), self._helper)
+                    ready = self._wait_until_ready(h_proc, clash_port, clash_secret, timeout=ready_timeout)
+                    if ready and not self._stopping_event.is_set():
+                        if engine.get("bypass_lan", True):
+                            self._apply_windows_mdns_routes(runtime["tun_interface_name"])
+                            self._write_session_marker(True, runtime["tun_interface_name"], self._mdns_routes)
+                        else:
+                            self._write_session_marker(True, runtime["tun_interface_name"])
+                        probe_ok, probe_err = self._verify_tunnel_connectivity(h_proc, mixed_port, timeout=6.0)
+                        if not probe_ok or self._stopping_event.is_set():
+                            self._helper.stop_core()
+                            self._cleanup_windows_mdns_routes()
+                            return (
+                                False,
+                                None,
+                                config,
+                                "Cancelled during shutdown." if self._stopping_event.is_set() else probe_err,
+                            )
+                        self._helper_managed = True
+                        return True, h_proc, config, ""
+
+                    if self._stopping_event.is_set():
+                        self._helper.stop_core()
+                        return False, None, config, "Cancelled during shutdown."
+
+                    h_status = self._helper.status()
                     self._helper.stop_core()
-                    return False, None, config, "Cancelled during shutdown." if self._stopping_event.is_set() else "Helper-managed sing-box did not become ready in time."
-                probe_ok, probe_err = self._verify_tunnel_connectivity(h_proc, mixed_port, timeout=6.0)
-                if not probe_ok or self._stopping_event.is_set():
-                    self._helper.stop_core()
-                    return False, None, config, "Cancelled during shutdown." if self._stopping_event.is_set() else probe_err
-                self._helper_managed = True
-                return True, h_proc, config, ""
+                    h_logs = [str(x) for x in (h_status.get("recent_logs") or []) if x]
+                    h_last_err = str(h_status.get("last_error") or "").strip()
+                    if not h_last_err and h_logs:
+                        h_last_err = self._extract_startup_error(h_logs, h_status.get("last_exit_code"))
+                    last_err = h_last_err or "Helper-managed sing-box did not become ready in time."
+                    exited_early = bool(h_status.get("ok")) and (not bool(h_status.get("running")))
+                    if attempt + 1 < max_attempts and (_is_wintun_busy_error(last_err, h_logs) or exited_early):
+                        next_tun_name = _rotate_tun_interface_name(base_tun_name, attempt + 1)
+                        self.ctx.emit_log(
+                            "SYSTEM",
+                            f"Wintun adapter '{current_tun_name}' is busy/ghosted ({last_err}); "
+                            f"cleaning orphaned sing-box processes and rotating TUN interface to '{next_tun_name}' "
+                            f"(attempt {attempt + 2}/{max_attempts})...",
+                        )
+                        self._cleanup_orphaned_singbox_processes()
+                        if self._stopping_event.wait(0.8):
+                            return False, None, config, "Cancelled during shutdown."
+                        _apply_tun_interface_name(config, runtime, next_tun_name)
+                        self._last_config = config
+                        continue
+                    return False, None, config, last_err
+                return False, None, config, last_err or "Helper-managed sing-box did not become ready in time."
             return (
                 False,
                 None,
@@ -861,22 +1028,23 @@ class SingboxRunner:
                 lines_copy = list(startup_lines)
             last_err = self._extract_startup_error(lines_copy, rc)
 
-            wintun_busy = any(
-                needle in last_err.lower()
-                for needle in (
-                    "already exists",
-                    "open existing adapter",
-                    "configure tun interface",
-                    "did not become ready",
-                )
-            )
+            wintun_busy = runtime["tun_enabled"] and _is_wintun_busy_error(last_err, lines_copy)
             if attempt + 1 < max_attempts and wintun_busy:
+                current_tun_name = str(runtime.get("tun_interface_name") or base_tun_name)
+                next_tun_name = _rotate_tun_interface_name(base_tun_name, attempt + 1)
                 self.ctx.emit_log(
                     "SYSTEM",
-                    "TUN adapter was still releasing from previous session; retrying cleanly in 1.5s...",
+                    f"Wintun adapter '{current_tun_name}' is busy/ghosted ({last_err}); "
+                    f"cleaning orphaned sing-box processes and rotating TUN interface to '{next_tun_name}' "
+                    f"(attempt {attempt + 2}/{max_attempts})...",
                 )
-                if self._stopping_event.wait(1.5):
+                self._cleanup_orphaned_singbox_processes()
+                self._cleanup_ghost_wintun_adapters([current_tun_name])
+                if self._stopping_event.wait(0.8):
                     return False, None, config, "Cancelled during shutdown."
+                _apply_tun_interface_name(config, runtime, next_tun_name)
+                self._last_config = config
+                payload = json.dumps(config).encode("utf-8")
                 continue
             break
 
@@ -1409,6 +1577,8 @@ class SingboxRunner:
                 self._stop_health_monitor()
                 proc = self._proc
                 self._proc = None
+                reader = self._reader_thread
+                self._reader_thread = None
                 was_helper = self._helper_managed
                 self._helper_managed = False
                 if was_helper:
@@ -1417,6 +1587,22 @@ class SingboxRunner:
                 elif proc is not None and proc.poll() is None:
                     self.ctx.emit_log("SYSTEM", "Stopping sing-box core...")
                     _graceful_stop_process(proc, timeout=3.5)
+                    if proc.poll() is None:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=1.5)
+                        except Exception:
+                            pass
+                if reader is not None and reader is not threading.current_thread():
+                    try:
+                        reader.join(timeout=1.0)
+                    except Exception:
+                        pass
+                if proc is not None and getattr(proc, "stdout", None) is not None:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
                 self._cleanup_windows_mdns_routes()
                 self._stop_ssh_relay()
                 self._stop_masque_relay()
@@ -1683,6 +1869,157 @@ class SingboxRunner:
         except Exception:
             return False
 
+    def _cleanup_orphaned_singbox_processes(self, exclude_pids: set[int] | None = None) -> list[int]:
+        """Terminate orphaned ModBox-owned sing-box.exe processes (never usque.exe)."""
+        if os.name != "nt":
+            return []
+        killed: list[int] = []
+        bin_dirs: set[Path] = {
+            (self.ctx.base_dir / "bin").resolve(),
+            (self.ctx.data_dir / "bin").resolve(),
+        }
+        try:
+            core_bin = self.find_core_binary()
+            if core_bin is not None:
+                bin_dirs.add(core_bin.resolve().parent)
+        except Exception:
+            pass
+        bin_dir_strs = {str(p).lower() for p in bin_dirs}
+
+        skip_pids: set[int] = {os.getpid()}
+        if exclude_pids:
+            skip_pids.update(int(p) for p in exclude_pids if p)
+        active_proc = self._proc
+        if active_proc is not None:
+            try:
+                if active_proc.poll() is None and active_proc.pid:
+                    skip_pids.add(int(active_proc.pid))
+            except Exception:
+                pass
+
+        psutil_used = False
+        try:
+            import psutil
+
+            psutil_used = True
+            for p in psutil.process_iter(["pid", "name", "exe"]):
+                try:
+                    pid = int(p.info.get("pid") or 0)
+                    if not pid or pid in skip_pids:
+                        continue
+                    pname = str(p.info.get("name") or "").strip().lower()
+                    if pname != "sing-box.exe":
+                        continue
+                    pexe = str(p.info.get("exe") or "").strip()
+                    if not pexe:
+                        continue
+                    if str(Path(pexe).resolve().parent).lower() not in bin_dir_strs:
+                        continue
+                    try:
+                        p.terminate()
+                        p.wait(timeout=1.5)
+                    except psutil.TimeoutExpired:
+                        try:
+                            p.kill()
+                            p.wait(timeout=1.0)
+                        except Exception:
+                            pass
+                    except Exception:
+                        try:
+                            self._run_net_cmd(["taskkill", "/F", "/PID", str(pid)])
+                        except Exception:
+                            pass
+                    killed.append(pid)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+                except Exception:
+                    continue
+        except Exception:
+            psutil_used = False
+
+        if not psutil_used:
+            try:
+                ps_cmd = (
+                    "Get-CimInstance Win32_Process -Filter \"Name='sing-box.exe'\" "
+                    "-ErrorAction SilentlyContinue | Select-Object ProcessId, ExecutablePath | ConvertTo-Json -Compress"
+                )
+                res = self._run_net_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd])
+                raw = (res.stdout or "").strip()
+                if raw:
+                    items = json.loads(raw)
+                    if isinstance(items, dict):
+                        items = [items]
+                    for item in items or []:
+                        pid = int(item.get("ProcessId") or 0)
+                        exe_path = str(item.get("ExecutablePath") or "").strip()
+                        if not pid or pid in skip_pids or not exe_path:
+                            continue
+                        if str(Path(exe_path).resolve().parent).lower() in bin_dir_strs:
+                            try:
+                                self._run_net_cmd(["taskkill", "/F", "/PID", str(pid)])
+                                killed.append(pid)
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+        return killed
+
+    def _cleanup_ghost_wintun_adapters(self, interface_names: list[str] | None = None) -> bool:
+        """Best-effort, non-blocking removal of disconnected ModBox Wintun ghost adapters."""
+        if os.name != "nt":
+            return False
+        if not _is_windows_admin():
+            return False
+
+        targets: list[str] = []
+        for candidate in [*(interface_names or []), "ModBoxVPN"]:
+            c = str(candidate or "").strip()
+            if c and c not in targets:
+                targets.append(c)
+
+        cleaned = False
+        deadline = time.monotonic() + 4.0
+        try:
+            res = subprocess.run(
+                ["pnputil", "/enum-devices", "/class", "Net", "/disconnected"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if res.returncode == 0 and res.stdout:
+                for dev in _parse_pnputil_disconnected_devices(res.stdout):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.2:
+                        break
+                    if not _is_target_wintun_device(dev, targets):
+                        continue
+                    inst_id = dev["instance_id"]
+                    try:
+                        rm_res = subprocess.run(
+                            ["pnputil", "/remove-device", inst_id],
+                            capture_output=True,
+                            text=True,
+                            timeout=min(3.0, rem),
+                            creationflags=CREATE_NO_WINDOW,
+                        )
+                        if rm_res.returncode == 0:
+                            cleaned = True
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
+        for if_name in targets:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                if self._cleanup_stale_tun_routes(if_name) > 0:
+                    cleaned = True
+            except Exception:
+                pass
+        return cleaned
+
     def _cleanup_orphaned_binaries(self) -> list[int]:
         """Terminate orphaned sing-box.exe / usque.exe processes launched from ModBox's bin/ dir."""
         if os.name != "nt":
@@ -1741,12 +2078,30 @@ class SingboxRunner:
     def repair_network(self) -> dict[str, Any]:
         """Full 1-click Windows network recovery: stop cores, disarm kill switch, clean routes/NRPT/proxy/DNS."""
         with self._lock:
+            candidate_ifaces: list[str] = []
+            rt_iface = str(self._runtime.get("tun_interface_name") or "").strip()
+            if rt_iface:
+                candidate_ifaces.append(rt_iface)
+            try:
+                if self._session_marker_path.exists():
+                    marker = json.loads(self._session_marker_path.read_text(encoding="utf-8"))
+                    if isinstance(marker, dict):
+                        m_iface = str(marker.get("tun_interface") or "").strip()
+                        if m_iface and m_iface not in candidate_ifaces:
+                            candidate_ifaces.append(m_iface)
+            except Exception:
+                pass
+            if "ModBoxVPN" not in candidate_ifaces:
+                candidate_ifaces.append("ModBoxVPN")
+
             self.disconnect()
             if os.name == "nt" and not _is_windows_admin() and self.is_helper_available():
                 self._helper.repair_network()
             killed = self._cleanup_orphaned_binaries()
             mdns_cleaned = self._cleanup_all_mdns_routes()
-            tun_routes_cleaned = self._cleanup_stale_tun_routes()
+            tun_routes_cleaned = 0
+            for if_name in candidate_ifaces:
+                tun_routes_cleaned += self._cleanup_stale_tun_routes(if_name)
             nrpt_ok = self._cleanup_stale_nrpt_rules()
             proxy_cleared = self._clear_stale_modbox_system_proxy()
             smart_dns_reverted = self._revert_smart_dns_on_cleanup()
