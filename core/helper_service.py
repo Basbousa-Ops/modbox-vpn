@@ -16,9 +16,11 @@ Security invariants:
 from __future__ import annotations
 
 import ctypes
+import errno
 import hashlib
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -31,8 +33,16 @@ from typing import Any
 
 SERVICE_NAME = "ModBoxVPNHelper"
 PIPE_NAME = r"\\.\pipe\ModBoxVPN_Helper_v1"
-HELPER_VERSION = "1.3.16"
+HELPER_VERSION = "1.3.17"
+NUM_PIPE_ACCEPTORS = 4
 MAX_IPC_LINE_BYTES = 2 * 1024 * 1024  # 2 MB hard cap
+
+ERROR_FILE_NOT_FOUND = 2
+ERROR_BROKEN_PIPE = 109
+ERROR_PIPE_BUSY = 231
+ERROR_PIPE_NOT_CONNECTED = 233
+
+_CLIENT_PIPE_LOCK = threading.RLock()
 
 ALLOWED_COMMANDS = frozenset({
     "ping",
@@ -362,12 +372,14 @@ class HelperCoreManager:
     def __init__(self, base_dir: Path, runtime_dir: Path | None = None):
         self.base_dir = Path(base_dir).resolve()
         self.runtime_dir = Path(runtime_dir) if runtime_dir is not None else get_helper_runtime_dir()
+        self._op_lock = threading.RLock()
         self._lock = threading.RLock()
         self._log_lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._reader_thread: threading.Thread | None = None
         self._recent_logs: deque[str] = deque(maxlen=80)
         self._last_exit_code: int | None = None
+        self._exit_logged: bool = False
         self._caller_pid: int | None = None
         self._tun_active: bool = False
         self._wfp_session: Any = None
@@ -561,43 +573,86 @@ class HelperCoreManager:
             pass
         return cleaned
 
+    def _record_proc_exit_locked(self, proc: Any, rc: int | None) -> None:
+        """Record process exit code and append a single diagnostic log line (caller must hold self._lock)."""
+        self._last_exit_code = rc
+        if not self._exit_logged:
+            self._exit_logged = True
+            pid_val = getattr(proc, "pid", "?")
+            with self._log_lock:
+                self._recent_logs.append(f"[helper] sing-box.exe exited (pid={pid_val}, code={rc}).")
+
     def _watchdog_loop(self) -> None:
         while not self._watchdog_stop.wait(1.0):
+            # Step 1: snapshot state under _lock
             with self._lock:
                 proc = self._proc
                 caller_pid = self._caller_pid
                 wfp_armed = self._wfp_armed
                 if proc is None and not wfp_armed:
                     return
-                proc_rc = proc.poll() if proc is not None else None
-                proc_dead = proc is not None and proc_rc is not None
-                caller_dead = caller_pid is not None and not _is_pid_alive(caller_pid)
-                if proc_dead or caller_dead:
-                    # Crash-safe teardown: immediately disarm dynamic WFP session
-                    if self._wfp_session is not None and self._wfp_armed:
-                        try:
-                            self._wfp_session.disarm()
-                        except Exception:
-                            pass
+
+            # Step 2: perform OS/process liveness checks outside _lock
+            proc_rc = proc.poll() if proc is not None else None
+            proc_dead = proc is not None and proc_rc is not None
+            caller_dead = caller_pid is not None and not _is_pid_alive(caller_pid)
+            if not (proc_dead or caller_dead):
+                continue
+
+            # Step 3: acquire _op_lock -> _lock and re-verify before tearing down
+            with self._op_lock:
+                wfp_to_disarm: Any = None
+                reader_to_join: threading.Thread | None = None
+                cur_proc: Any = None
+                need_stop_proc = False
+                need_mdns_cleanup = False
+
+                with self._lock:
+                    cur_proc = self._proc
+                    cur_caller_pid = self._caller_pid
+                    cur_wfp_armed = self._wfp_armed
+                    cur_proc_rc = cur_proc.poll() if cur_proc is not None else None
+                    cur_proc_dead = cur_proc is not None and cur_proc_rc is not None
+                    cur_caller_dead = cur_caller_pid is not None and not _is_pid_alive(cur_caller_pid)
+                    if not (cur_proc_dead or cur_caller_dead):
+                        continue
+
+                    # Crash-safe teardown: disarm dynamic WFP session outside _lock
+                    if self._wfp_session is not None and cur_wfp_armed:
+                        wfp_to_disarm = self._wfp_session
                         self._wfp_armed = False
-                    # If UI died while kill-switch or TUN was active, stop sing-box cleanly
-                    if caller_dead and proc is not None and proc.poll() is None:
-                        self._stop_proc_locked()
-                    elif proc_dead:
-                        self._cleanup_windows_mdns_routes()
-                        self._last_exit_code = proc_rc
+
+                    if cur_caller_dead and cur_proc is not None and cur_proc_rc is None:
+                        need_stop_proc = True
+                    elif cur_proc_dead:
+                        self._record_proc_exit_locked(cur_proc, cur_proc_rc)
                         reader = self._reader_thread
                         self._reader_thread = None
-                        if reader is not None and reader is not threading.current_thread():
-                            if getattr(proc, "stdout", None) is not None or reader.is_alive():
-                                try:
-                                    reader.join(timeout=0.3)
-                                except Exception:
-                                    pass
                         self._proc = None
                         self._tun_active = False
-                    if caller_dead:
+                        need_mdns_cleanup = True
+                        if reader is not None and reader is not threading.current_thread():
+                            if getattr(cur_proc, "stdout", None) is not None or reader.is_alive():
+                                reader_to_join = reader
+
+                    if cur_caller_dead:
                         self._caller_pid = None
+
+                if wfp_to_disarm is not None:
+                    try:
+                        wfp_to_disarm.disarm()
+                    except Exception:
+                        pass
+
+                if need_stop_proc:
+                    self._stop_proc_locked()
+                elif need_mdns_cleanup:
+                    self._cleanup_windows_mdns_routes()
+                    if reader_to_join is not None:
+                        try:
+                            reader_to_join.join(timeout=0.3)
+                        except Exception:
+                            pass
 
     @staticmethod
     def _run_net_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -742,12 +797,16 @@ class HelperCoreManager:
                 pass
 
     def _stop_proc_locked(self) -> None:
+        """Stop active sing-box process without holding self._lock across OS waits (caller holds _op_lock)."""
+        with self._lock:
+            proc = self._proc
+            reader = self._reader_thread
+            self._proc = None
+            self._tun_active = False
+            self._reader_thread = None
+            self._exit_logged = True
+
         self._cleanup_windows_mdns_routes()
-        proc = self._proc
-        reader = self._reader_thread
-        self._proc = None
-        self._tun_active = False
-        self._reader_thread = None
         if proc is None:
             return
         if proc.poll() is None:
@@ -768,9 +827,11 @@ class HelperCoreManager:
                     except Exception:
                         pass
         try:
-            self._last_exit_code = proc.poll()
+            rc = proc.poll()
         except Exception:
-            pass
+            rc = None
+        with self._lock:
+            self._last_exit_code = rc
         if reader is not None and reader is not threading.current_thread():
             if getattr(proc, "stdout", None) is not None or reader.is_alive():
                 try:
@@ -795,33 +856,42 @@ class HelperCoreManager:
             return {"ok": True, "version": HELPER_VERSION, "elevated": True}
 
         if cmd == "status":
+            reader_to_join: threading.Thread | None = None
             with self._lock:
                 proc = self._proc
                 rc = proc.poll() if proc is not None else None
                 running = proc is not None and rc is None
                 if proc is not None and rc is not None:
-                    self._last_exit_code = rc
+                    self._record_proc_exit_locked(proc, rc)
                     reader = self._reader_thread
                     if reader is not None and reader is not threading.current_thread():
                         if getattr(proc, "stdout", None) is not None or reader.is_alive():
-                            try:
-                                reader.join(timeout=0.3)
-                            except Exception:
-                                pass
-                with self._log_lock:
-                    logs = list(self._recent_logs)
-                last_err = None if running else _extract_last_error(logs, self._last_exit_code)
-                return {
-                    "ok": True,
-                    "version": HELPER_VERSION,
-                    "running": running,
-                    "pid": proc.pid if running and proc else None,
-                    "tun": bool(self._tun_active and running),
-                    "kill_switch_armed": bool(self._wfp_armed),
-                    "recent_logs": logs,
-                    "last_exit_code": self._last_exit_code,
-                    "last_error": last_err,
-                }
+                            reader_to_join = reader
+                pid_val = proc.pid if running and proc else None
+                tun_val = bool(self._tun_active and running)
+                wfp_armed = bool(self._wfp_armed)
+                last_exit = self._last_exit_code
+
+            if reader_to_join is not None:
+                try:
+                    reader_to_join.join(timeout=0.3)
+                except Exception:
+                    pass
+
+            with self._log_lock:
+                logs = list(self._recent_logs)
+            last_err = None if running else _extract_last_error(logs, last_exit)
+            return {
+                "ok": True,
+                "version": HELPER_VERSION,
+                "running": running,
+                "pid": pid_val,
+                "tun": tun_val,
+                "kill_switch_armed": wfp_armed,
+                "recent_logs": logs,
+                "last_exit_code": last_exit,
+                "last_error": last_err,
+            }
 
         if cmd == "start_core":
             config = req.get("config")
@@ -835,14 +905,18 @@ class HelperCoreManager:
             except Exception as exc:
                 return {"ok": False, "error": f"Config write failed: {exc}"}
 
-            with self._lock:
+            with self._op_lock:
                 self._stop_proc_locked()
-                with self._log_lock:
-                    self._recent_logs.clear()
-                self._last_exit_code = None
+                with self._lock:
+                    with self._log_lock:
+                        self._recent_logs.clear()
+                    self._last_exit_code = None
+                    self._exit_logged = False
+
                 self._cleanup_orphaned_singbox_processes()
                 if req.get("cleanup_wintun"):
                     self._cleanup_ghost_wintun_adapters(_extract_tun_interface_names(config))
+
                 kwargs: dict[str, Any] = {
                     "stdout": subprocess.PIPE,
                     "stderr": subprocess.STDOUT,
@@ -858,42 +932,52 @@ class HelperCoreManager:
                     proc = subprocess.Popen([str(core_path), "run", "-c", str(cfg_path)], **kwargs)
                 except Exception as exc:
                     return {"ok": False, "error": f"Failed to spawn sing-box: {exc}"}
-                self._proc = proc
-                self._caller_pid = caller_pid
-                self._tun_active = bool(req.get("tun", True))
-                if os.name == "nt" and self._tun_active and self._should_pin_mdns(config):
+
+                tun_active = bool(req.get("tun", True))
+                if os.name == "nt" and tun_active and self._should_pin_mdns(config):
                     tun_names = _extract_tun_interface_names(config)
                     self._pin_windows_mdns_routes(tun_names[0])
-                if getattr(proc, "stdout", None) is not None:
-                    reader = threading.Thread(
-                        target=self._read_proc_output,
-                        args=(proc,),
-                        daemon=True,
-                        name="modbox-helper-logs",
-                    )
-                    self._reader_thread = reader
-                    reader.start()
-                else:
-                    self._reader_thread = None
-                self._start_watchdog_locked()
+
+                with self._lock:
+                    self._proc = proc
+                    self._caller_pid = caller_pid
+                    self._tun_active = tun_active
+                    if getattr(proc, "stdout", None) is not None:
+                        reader = threading.Thread(
+                            target=self._read_proc_output,
+                            args=(proc,),
+                            daemon=True,
+                            name="modbox-helper-logs",
+                        )
+                        self._reader_thread = reader
+                        reader.start()
+                    else:
+                        self._reader_thread = None
+                    self._start_watchdog_locked()
                 return {"ok": True, "pid": proc.pid, "config_path": str(cfg_path)}
 
         if cmd == "stop_core":
-            with self._lock:
+            with self._op_lock:
                 self._stop_proc_locked()
-                if self._wfp_session is not None and self._wfp_armed:
-                    self._wfp_session.disarm()
-                    self._wfp_armed = False
+                wfp_to_disarm: Any = None
+                with self._lock:
+                    if self._wfp_session is not None and self._wfp_armed:
+                        wfp_to_disarm = self._wfp_session
+                        self._wfp_armed = False
+                if wfp_to_disarm is not None:
+                    wfp_to_disarm.disarm()
                 return {"ok": True}
 
         if cmd == "apply_kill_switch":
             action = str(req.get("action") or "").strip().lower()
             params = req.get("params") if isinstance(req.get("params"), dict) else {}
-            with self._lock:
-                wfp = self._ensure_wfp()
+            with self._op_lock:
+                with self._lock:
+                    wfp = self._ensure_wfp()
                 if action == "disable":
+                    with self._lock:
+                        self._wfp_armed = False
                     wfp.disarm()
-                    self._wfp_armed = False
                     return {"ok": True, "armed": False}
                 if action == "enable":
                     core_path = str((self.base_dir / "bin" / "sing-box.exe").resolve())
@@ -905,52 +989,65 @@ class HelperCoreManager:
                         extra_app_paths=list(params.get("extra_app_paths") or []),
                         usque_exe_paths=list(params.get("usque_exe_paths") or []),
                     )
-                    self._wfp_armed = bool(ok)
-                    if ok:
-                        self._caller_pid = caller_pid
-                        self._start_watchdog_locked()
-                    return {"ok": ok, "armed": self._wfp_armed, "message": msg}
+                    with self._lock:
+                        self._wfp_armed = bool(ok)
+                        if ok:
+                            self._caller_pid = caller_pid
+                            self._start_watchdog_locked()
+                        armed_val = self._wfp_armed
+                    return {"ok": ok, "armed": armed_val, "message": msg}
                 return {"ok": False, "error": "apply_kill_switch action must be 'enable' or 'disable'."}
 
         if cmd == "repair_network":
-            with self._lock:
+            with self._op_lock:
                 self._stop_proc_locked()
-                if self._wfp_session is not None and self._wfp_armed:
-                    self._wfp_session.disarm()
-                    self._wfp_armed = False
-            try:
-                from core.registry import AppContext
-                from core.singbox_runner import SingboxRunner
+                wfp_to_disarm = None
+                with self._lock:
+                    if self._wfp_session is not None and self._wfp_armed:
+                        wfp_to_disarm = self._wfp_session
+                        self._wfp_armed = False
+                if wfp_to_disarm is not None:
+                    wfp_to_disarm.disarm()
+                try:
+                    from core.registry import AppContext
+                    from core.singbox_runner import SingboxRunner
 
-                ctx = AppContext(self.base_dir, data_dir=self.runtime_dir / "repair_data")
-                runner = SingboxRunner(ctx)
-                res = runner.repair_network()
-                return {"ok": True, "details": res}
-            except Exception as exc:
-                return {"ok": False, "error": str(exc)}
+                    ctx = AppContext(self.base_dir, data_dir=self.runtime_dir / "repair_data")
+                    runner = SingboxRunner(ctx)
+                    res = runner.repair_network()
+                    return {"ok": True, "details": res}
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc)}
 
         return {"ok": False, "error": "Unhandled command."}
 
     def shutdown(self) -> None:
         self._watchdog_stop.set()
-        with self._lock:
-            if self._wfp_session is not None and self._wfp_armed:
+        with self._op_lock:
+            wfp_to_disarm: Any = None
+            with self._lock:
+                if self._wfp_session is not None and self._wfp_armed:
+                    wfp_to_disarm = self._wfp_session
+                    self._wfp_armed = False
+            if wfp_to_disarm is not None:
                 try:
-                    self._wfp_session.disarm()
+                    wfp_to_disarm.disarm()
                 except Exception:
                     pass
-                self._wfp_armed = False
             self._stop_proc_locked()
 
 
 class HelperPipeServer:
     """Windows Named Pipe JSON-line RPC server with explicit DACL and peer PID/SID checks."""
 
-    def __init__(self, base_dir: Path, pipe_name: str = PIPE_NAME):
+    def __init__(self, base_dir: Path, pipe_name: str = PIPE_NAME, num_acceptors: int = NUM_PIPE_ACCEPTORS):
         self.base_dir = Path(base_dir).resolve()
         self.pipe_name = pipe_name
+        self.num_acceptors = max(1, int(num_acceptors))
         self.manager = HelperCoreManager(self.base_dir)
         self._stop_event = threading.Event()
+        self._acceptor_threads: list[threading.Thread] = []
+        self._acceptors_lock = threading.Lock()
 
     def _create_pipe_instance(self) -> int:
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -1077,7 +1174,7 @@ class HelperPipeServer:
             except Exception:
                 pass
 
-    def serve_forever(self) -> None:
+    def _acceptor_loop(self) -> None:
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
         k32.ConnectNamedPipe.restype = wintypes.BOOL
@@ -1109,38 +1206,77 @@ class HelperPipeServer:
                 break
             threading.Thread(target=self._handle_client, args=(h_pipe,), daemon=True).start()
 
+    def serve_forever(self) -> None:
+        count = max(1, int(self.num_acceptors))
+        threads = [
+            threading.Thread(
+                target=self._acceptor_loop,
+                daemon=True,
+                name=f"modbox-pipe-acceptor-{idx}",
+            )
+            for idx in range(count)
+        ]
+        with self._acceptors_lock:
+            self._acceptor_threads = list(threads)
+        try:
+            for t in threads:
+                t.start()
+            while any(t.is_alive() for t in threads):
+                for t in threads:
+                    if t.is_alive():
+                        t.join(timeout=0.5)
+        finally:
+            with self._acceptors_lock:
+                self._acceptor_threads = []
+
+    def _send_wake_connect(self, wait_ms: int) -> None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        GENERIC_READ = 0x80000000
+        GENERIC_WRITE = 0x40000000
+        OPEN_EXISTING = 3
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+        k32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+        k32.WaitNamedPipeW.restype = wintypes.BOOL
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+            ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.WaitNamedPipeW(self.pipe_name, wait_ms)
+        h = k32.CreateFileW(
+            self.pipe_name,
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            None,
+            OPEN_EXISTING,
+            0,
+            None,
+        )
+        if h and h != INVALID_HANDLE_VALUE:
+            k32.CloseHandle(h)
+
     def stop(self) -> None:
         self._stop_event.set()
+        with self._acceptors_lock:
+            threads = list(self._acceptor_threads)
         if os.name == "nt":
-            try:
-                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-                GENERIC_READ = 0x80000000
-                GENERIC_WRITE = 0x40000000
-                OPEN_EXISTING = 3
-                INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-                k32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
-                k32.WaitNamedPipeW.restype = wintypes.BOOL
-                k32.CreateFileW.argtypes = [
-                    wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-                    ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
-                ]
-                k32.CreateFileW.restype = wintypes.HANDLE
-                k32.CloseHandle.argtypes = [wintypes.HANDLE]
-                k32.CloseHandle.restype = wintypes.BOOL
-                k32.WaitNamedPipeW(self.pipe_name, 500)
-                h = k32.CreateFileW(
-                    self.pipe_name,
-                    GENERIC_READ | GENERIC_WRITE,
-                    0,
-                    None,
-                    OPEN_EXISTING,
-                    0,
-                    None,
-                )
-                if h and h != INVALID_HANDLE_VALUE:
-                    k32.CloseHandle(h)
-            except Exception:
-                pass
+            if not threads:
+                try:
+                    self._send_wake_connect(500)
+                except Exception:
+                    pass
+            else:
+                deadline = time.monotonic() + 2.0
+                while any(t.is_alive() for t in threads) and time.monotonic() < deadline:
+                    try:
+                        self._send_wake_connect(200)
+                    except Exception:
+                        pass
+                    for t in threads:
+                        if t.is_alive():
+                            t.join(timeout=0.05)
         self.manager.shutdown()
 
 
@@ -1157,17 +1293,55 @@ class HelperClient:
         raw = (json.dumps(payload) + "\n").encode("utf-8")
         if len(raw) > MAX_IPC_LINE_BYTES:
             return {"ok": False, "error": "IPC payload exceeds 2 MB limit."}
-        try:
-            with open(self.pipe_name, "r+b", buffering=0) as pipe:
-                pipe.write(raw)
-                line = pipe.readline()
-                if not line:
-                    return {"ok": False, "error": "Empty response from helper service."}
-                return json.loads(line.decode("utf-8", errors="replace"))
-        except OSError as exc:
-            return {"ok": False, "error": f"Helper service unavailable: {exc}", "unavailable": True}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+
+        deadline = time.monotonic() + max(0.2, min(float(self.timeout), 3.0))
+        not_found_wait_count = 0
+        with _CLIENT_PIPE_LOCK:
+            while True:
+                try:
+                    with open(self.pipe_name, "r+b", buffering=0) as pipe:
+                        pipe.write(raw)
+                        line = pipe.readline()
+                        if not line:
+                            return {"ok": False, "error": "Empty response from helper service."}
+                        return json.loads(line.decode("utf-8", errors="replace"))
+                except OSError as exc:
+                    winerror = getattr(exc, "winerror", None)
+                    errno_val = getattr(exc, "errno", None)
+                    if winerror == ERROR_FILE_NOT_FOUND or (winerror is None and errno_val == errno.ENOENT):
+                        return {"ok": False, "error": f"Helper service unavailable: {exc}", "unavailable": True}
+                    is_pipe_busy = winerror == ERROR_PIPE_BUSY or (winerror is None and errno_val == errno.EINVAL)
+                    if is_pipe_busy or winerror in (ERROR_PIPE_NOT_CONNECTED, ERROR_BROKEN_PIPE):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return {"ok": False, "error": f"Helper service unavailable: {exc}", "unavailable": True}
+                        if is_pipe_busy:
+                            try:
+                                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                                k32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+                                k32.WaitNamedPipeW.restype = wintypes.BOOL
+                                wait_ms = max(50, min(500, int(remaining * 1000)))
+                                ctypes.set_last_error(0)
+                                ok_wait = k32.WaitNamedPipeW(self.pipe_name, wait_ms)
+                                if not ok_wait and ctypes.get_last_error() == ERROR_FILE_NOT_FOUND:
+                                    not_found_wait_count += 1
+                                    if not_found_wait_count >= 2:
+                                        return {
+                                            "ok": False,
+                                            "error": f"Helper service unavailable: {exc}",
+                                            "unavailable": True,
+                                        }
+                                else:
+                                    not_found_wait_count = 0
+                            except Exception:
+                                pass
+                        sleep_sec = min(remaining, random.uniform(0.02, 0.06))
+                        if sleep_sec > 0:
+                            time.sleep(sleep_sec)
+                        continue
+                    return {"ok": False, "error": f"Helper service unavailable: {exc}", "unavailable": True}
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc)}
 
     def ping(self) -> dict[str, Any]:
         return self.request({"cmd": "ping"})

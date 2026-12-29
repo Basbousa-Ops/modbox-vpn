@@ -204,33 +204,95 @@ class _HelperProcAdapter:
     def __init__(self, pid: int, helper: HelperClient):
         self.pid = int(pid)
         self._helper = helper
+        self._lock = threading.RLock()
         self._stopped = False
+        self._exit_code: int | None = None
+        self._consecutive_errors = 0
+        self._first_error_mono: float | None = None
+        self._last_ok_mono: float | None = None
+        self._poll_ttl_sec: float = 0.6
+        self._error_threshold: int = 5
+        self._error_window_sec: float = 4.0
+        self._stop_wait_event = threading.Event()
         self.stdout = None
         self.stdin = None
 
     def poll(self) -> int | None:
-        if self._stopped:
-            return 0
-        st = self._helper.status()
-        if st.get("ok") and st.get("running") and int(st.get("pid") or 0) == self.pid:
+        with self._lock:
+            if self._stopped:
+                return self._exit_code if self._exit_code is not None else 0
+            now = time.monotonic()
+            if (
+                self._last_ok_mono is not None
+                and self._consecutive_errors == 0
+                and 0.0 <= (now - self._last_ok_mono) < self._poll_ttl_sec
+            ):
+                return None
+
+            try:
+                st = self._helper.status()
+            except Exception:
+                st = {"ok": False, "unavailable": True}
+            if not isinstance(st, dict):
+                st = {"ok": False, "unavailable": True}
+
+            if st.get("ok"):
+                if st.get("running") and int(st.get("pid") or 0) == self.pid:
+                    self._consecutive_errors = 0
+                    self._first_error_mono = None
+                    self._last_ok_mono = time.monotonic()
+                    return None
+                raw_rc = st.get("last_exit_code")
+                try:
+                    self._exit_code = int(raw_rc) if raw_rc is not None else 0
+                except (TypeError, ValueError):
+                    self._exit_code = 0
+                self._stopped = True
+                self._stop_wait_event.set()
+                return self._exit_code
+
+            err_now = time.monotonic()
+            self._consecutive_errors += 1
+            if self._first_error_mono is None:
+                self._first_error_mono = err_now
+            if (
+                self._consecutive_errors >= self._error_threshold
+                and (err_now - self._first_error_mono) >= self._error_window_sec
+            ):
+                self._exit_code = -1
+                self._stopped = True
+                self._stop_wait_event.set()
+                return -1
             return None
-        self._stopped = True
-        return 0
 
     def wait(self, timeout: float | None = None) -> int:
-        deadline = (time.time() + timeout) if timeout is not None else None
-        while self.poll() is None:
-            if deadline is not None and time.time() >= deadline:
-                raise subprocess.TimeoutExpired(cmd="sing-box", timeout=timeout or 0)
-            time.sleep(0.2)
-        return 0
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        while True:
+            rc = self.poll()
+            if rc is not None:
+                return rc
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise subprocess.TimeoutExpired(cmd="sing-box", timeout=timeout or 0)
+                wait_slice = min(1.0, rem)
+            else:
+                wait_slice = 1.0
+            self._stop_wait_event.wait(timeout=wait_slice)
+
+    def mark_stopped(self, exit_code: int = 0) -> None:
+        with self._lock:
+            self._stopped = True
+            if self._exit_code is None:
+                self._exit_code = exit_code
+            self._stop_wait_event.set()
 
     def terminate(self) -> None:
-        self._stopped = True
+        self.mark_stopped(0)
         self._helper.stop_core()
 
     def kill(self) -> None:
-        self._stopped = True
+        self.mark_stopped(0)
         self._helper.stop_core()
 
 
@@ -372,11 +434,11 @@ class SingboxRunner:
         now = time.monotonic()
         cached = self._helper_avail_cache
         if cached is not None:
-            ttl = 3.0 if cached[1] else 0.75
-            if (now - cached[0]) < ttl:
+            ttl = 5.0 if cached[1] else 1.5
+            if 0.0 <= (now - cached[0]) < ttl:
                 return cached[1]
         avail = self._helper.is_available()
-        self._helper_avail_cache = (now, avail)
+        self._helper_avail_cache = (time.monotonic(), avail)
         return avail
 
     def find_core_binary(self) -> Path | None:
@@ -1280,6 +1342,11 @@ class SingboxRunner:
                 "tun_address": engine.get("tun_address") or "172.19.0.1/30",
             }
 
+            if os.name == "nt" and runtime["tun_enabled"] and not _is_windows_admin():
+                cached_helper = self._helper_avail_cache
+                if cached_helper is not None and not cached_helper[1]:
+                    self.invalidate_helper_cache()
+
             # Let modules prepare before config build (e.g., start bandwidth limiter local relays)
             if self.ctx.registry:
                 self.ctx.registry.dispatch("on_before_connect", profile, runtime)
@@ -1591,6 +1658,12 @@ class SingboxRunner:
                 self._helper_managed = False
                 if was_helper:
                     self.ctx.emit_log("SYSTEM", "Stopping helper-managed sing-box core...")
+                    if proc is not None:
+                        if hasattr(proc, "mark_stopped"):
+                            proc.mark_stopped(0)
+                        elif hasattr(proc, "_stop_wait_event"):
+                            proc._stopped = True
+                            proc._stop_wait_event.set()
                     self._helper.stop_core()
                 elif proc is not None and proc.poll() is None:
                     self.ctx.emit_log("SYSTEM", "Stopping sing-box core...")
@@ -2414,6 +2487,9 @@ class SingboxRunner:
         with self._lock:
             if self._stopping_event.is_set() or self._stopping or self._proc is not proc:
                 return
+            is_helper_proc = isinstance(proc, _HelperProcAdapter) or getattr(proc, "_helper", None) is not None
+            if is_helper_proc or self._helper_managed:
+                self._helper_managed = False
             self._stop_health_monitor()
             self._proc = None
             self._cleanup_windows_mdns_routes()
@@ -2439,7 +2515,22 @@ class SingboxRunner:
                 if self.ctx.registry:
                     self.ctx.registry.dispatch("on_disconnected")
             else:
-                self._last_error = f"sing-box stopped unexpectedly (exit code {rc})."
+                h_err = ""
+                h_logs: list[str] = []
+                if is_helper_proc:
+                    try:
+                        h_st = self._helper.status()
+                        if isinstance(h_st, dict) and h_st.get("ok"):
+                            h_err = str(h_st.get("last_error") or "").strip()
+                            h_logs = [str(x) for x in (h_st.get("recent_logs") or []) if x]
+                    except Exception:
+                        pass
+                for ln in h_logs[-5:]:
+                    self.ctx.emit_log("CORE", ln)
+                if h_err:
+                    self._last_error = f"sing-box stopped unexpectedly (exit code {rc}): {h_err}"
+                else:
+                    self._last_error = f"sing-box stopped unexpectedly (exit code {rc})."
                 self.ctx.emit_log("ERROR", self._last_error)
                 if self.ctx.registry:
                     self.ctx.registry.dispatch("on_disconnected")

@@ -382,8 +382,8 @@ class UpdaterModule(BaseModule):
             except Exception:
                 pass
         if self.ctx.registry:
-            return str(self.ctx.registry.get_manifest().get("version") or "1.3.16")
-        return "1.3.16"
+            return str(self.ctx.registry.get_manifest().get("version") or "1.3.17")
+        return "1.3.17"
 
     def _find_usque_path(self) -> Path | None:
         return find_usque_binary(self.ctx.base_dir, self.ctx.data_dir)
