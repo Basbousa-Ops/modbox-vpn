@@ -31,7 +31,7 @@ from typing import Any
 
 SERVICE_NAME = "ModBoxVPNHelper"
 PIPE_NAME = r"\\.\pipe\ModBoxVPN_Helper_v1"
-HELPER_VERSION = "1.3.8"
+HELPER_VERSION = "1.3.16"
 MAX_IPC_LINE_BYTES = 2 * 1024 * 1024  # 2 MB hard cap
 
 ALLOWED_COMMANDS = frozenset({
@@ -340,6 +340,12 @@ def _is_pid_alive(pid: int) -> bool:
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     SYNCHRONIZE = 0x00100000
     WAIT_TIMEOUT = 0x00000102
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
     h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid)
     if not h:
         return False
@@ -366,6 +372,7 @@ class HelperCoreManager:
         self._tun_active: bool = False
         self._wfp_session: Any = None
         self._wfp_armed: bool = False
+        self._mdns_routes: list[tuple[str, int]] = []
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
 
@@ -577,6 +584,7 @@ class HelperCoreManager:
                     if caller_dead and proc is not None and proc.poll() is None:
                         self._stop_proc_locked()
                     elif proc_dead:
+                        self._cleanup_windows_mdns_routes()
                         self._last_exit_code = proc_rc
                         reader = self._reader_thread
                         self._reader_thread = None
@@ -591,7 +599,150 @@ class HelperCoreManager:
                     if caller_dead:
                         self._caller_pid = None
 
+    @staticmethod
+    def _run_net_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+
+    @staticmethod
+    def _should_pin_mdns(config: dict[str, Any] | None) -> bool:
+        if not isinstance(config, dict):
+            return False
+        for inb in config.get("inbounds") or []:
+            if isinstance(inb, dict) and inb.get("type") == "tun":
+                excludes = inb.get("route_exclude_address") or []
+                if isinstance(excludes, list) and "224.0.0.0/4" in excludes:
+                    return True
+        route = config.get("route")
+        if isinstance(route, dict):
+            for r in route.get("rules") or []:
+                if not isinstance(r, dict):
+                    continue
+                if r.get("outbound") == "direct":
+                    if r.get("ip_is_private") is True:
+                        return True
+                    cidrs = r.get("ip_cidr") or []
+                    if isinstance(cidrs, list) and "224.0.0.0/4" in cidrs:
+                        return True
+        return False
+
+    def _discover_physical_lan_interface_idx(self, tun_if_name: str) -> int | None:
+        if os.name != "nt":
+            return None
+        try:
+            iface_res = self._run_net_cmd(["netsh", "interface", "ipv4", "show", "interfaces"])
+            route_res = self._run_net_cmd(["netsh", "interface", "ipv4", "show", "route"])
+        except Exception:
+            return None
+
+        if iface_res.returncode != 0 or route_res.returncode != 0:
+            return None
+
+        tun_norm = (tun_if_name or "").strip().lower()
+        ifaces: dict[int, tuple[int, str]] = {}
+        for raw_line in (iface_res.stdout or "").splitlines():
+            parts = raw_line.strip().split(None, 4)
+            if len(parts) < 5:
+                continue
+            try:
+                idx = int(parts[0])
+                iface_met = int(parts[1])
+                int(parts[2])
+            except ValueError:
+                continue
+            state = parts[3].strip().lower()
+            name = parts[4].strip()
+            if idx == 1 or "loopback" in name.lower():
+                continue
+            if tun_norm and name.lower() == tun_norm:
+                continue
+            if state == "disconnected":
+                continue
+            ifaces[idx] = (iface_met, name)
+
+        candidates: list[tuple[int, int, int]] = []
+        for raw_line in (route_res.stdout or "").splitlines():
+            parts = raw_line.strip().split(None, 5)
+            if len(parts) < 5:
+                continue
+            try:
+                route_met = int(parts[2])
+                idx = int(parts[4])
+            except ValueError:
+                continue
+            prefix = parts[3].strip()
+            if prefix != "0.0.0.0/0" or idx not in ifaces:
+                continue
+            iface_met, _name = ifaces[idx]
+            candidates.append((iface_met + route_met, route_met, idx))
+
+        if not candidates:
+            return None
+        candidates.sort()
+        return candidates[0][2]
+
+    def _pin_windows_mdns_routes(self, tun_if_name: str) -> None:
+        if os.name != "nt":
+            return
+        if self._mdns_routes:
+            self._cleanup_windows_mdns_routes()
+
+        phys_idx = self._discover_physical_lan_interface_idx(tun_if_name)
+        if phys_idx is None:
+            return
+
+        targets = [
+            ("224.0.0.0/24", "224.0.0.0", "255.255.255.0"),
+            ("224.0.0.251/32", "224.0.0.251", "255.255.255.255"),
+        ]
+        for prefix, ip_addr, mask in targets:
+            cmds = [
+                ["netsh", "interface", "ipv4", "add", "route", f"prefix={prefix}", f"interface={phys_idx}", "nexthop=0.0.0.0", "metric=1", "store=active"],
+                ["netsh", "interface", "ipv4", "set", "route", f"prefix={prefix}", f"interface={phys_idx}", "nexthop=0.0.0.0", "metric=1", "store=active"],
+                ["route.exe", "ADD", ip_addr, "MASK", mask, "0.0.0.0", "METRIC", "1", "IF", str(phys_idx)],
+            ]
+            ok = False
+            for cmd in cmds:
+                try:
+                    if self._run_net_cmd(cmd).returncode == 0:
+                        ok = True
+                        break
+                except Exception:
+                    continue
+            if ok:
+                self._mdns_routes.append((prefix, phys_idx))
+
+    def _cleanup_windows_mdns_routes(self) -> None:
+        if not self._mdns_routes:
+            return
+        routes = list(self._mdns_routes)
+        self._mdns_routes.clear()
+        if os.name != "nt":
+            return
+        for prefix, phys_idx in routes:
+            try:
+                self._run_net_cmd(
+                    [
+                        "netsh",
+                        "interface",
+                        "ipv4",
+                        "delete",
+                        "route",
+                        f"prefix={prefix}",
+                        f"interface={phys_idx}",
+                        "store=active",
+                    ]
+                )
+            except Exception:
+                pass
+
     def _stop_proc_locked(self) -> None:
+        self._cleanup_windows_mdns_routes()
         proc = self._proc
         reader = self._reader_thread
         self._proc = None
@@ -710,6 +861,9 @@ class HelperCoreManager:
                 self._proc = proc
                 self._caller_pid = caller_pid
                 self._tun_active = bool(req.get("tun", True))
+                if os.name == "nt" and self._tun_active and self._should_pin_mdns(config):
+                    tun_names = _extract_tun_interface_names(config)
+                    self._pin_windows_mdns_routes(tun_names[0])
                 if getattr(proc, "stdout", None) is not None:
                     reader = threading.Thread(
                         target=self._read_proc_output,
@@ -742,7 +896,7 @@ class HelperCoreManager:
                     self._wfp_armed = False
                     return {"ok": True, "armed": False}
                 if action == "enable":
-                    core_path = str(params.get("core_exe_path") or (self.base_dir / "bin" / "sing-box.exe"))
+                    core_path = str((self.base_dir / "bin" / "sing-box.exe").resolve())
                     ok, msg = wfp.arm(
                         core_exe_path=core_path,
                         tun_cidr_v4=str(params.get("tun_cidr_v4") or "172.19.0.1/30"),
@@ -927,7 +1081,10 @@ class HelperPipeServer:
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
         k32.ConnectNamedPipe.restype = wintypes.BOOL
+        k32.DisconnectNamedPipe.argtypes = [wintypes.HANDLE]
+        k32.DisconnectNamedPipe.restype = wintypes.BOOL
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
         ERROR_PIPE_CONNECTED = 535
 
         while not self._stop_event.is_set():
@@ -940,14 +1097,50 @@ class HelperPipeServer:
             connected = k32.ConnectNamedPipe(h_pipe, None)
             if not connected and ctypes.get_last_error() != ERROR_PIPE_CONNECTED:
                 k32.CloseHandle(h_pipe)
+                if self._stop_event.is_set():
+                    break
                 continue
             if self._stop_event.is_set():
+                try:
+                    k32.DisconnectNamedPipe(h_pipe)
+                except Exception:
+                    pass
                 k32.CloseHandle(h_pipe)
                 break
             threading.Thread(target=self._handle_client, args=(h_pipe,), daemon=True).start()
 
     def stop(self) -> None:
         self._stop_event.set()
+        if os.name == "nt":
+            try:
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                GENERIC_READ = 0x80000000
+                GENERIC_WRITE = 0x40000000
+                OPEN_EXISTING = 3
+                INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+                k32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+                k32.WaitNamedPipeW.restype = wintypes.BOOL
+                k32.CreateFileW.argtypes = [
+                    wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                    ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+                ]
+                k32.CreateFileW.restype = wintypes.HANDLE
+                k32.CloseHandle.argtypes = [wintypes.HANDLE]
+                k32.CloseHandle.restype = wintypes.BOOL
+                k32.WaitNamedPipeW(self.pipe_name, 500)
+                h = k32.CreateFileW(
+                    self.pipe_name,
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    None,
+                    OPEN_EXISTING,
+                    0,
+                    None,
+                )
+                if h and h != INVALID_HANDLE_VALUE:
+                    k32.CloseHandle(h)
+            except Exception:
+                pass
         self.manager.shutdown()
 
 
@@ -1021,6 +1214,161 @@ def relaunch_elevated(args: list[str] | None = None) -> bool:
         return False
 
 
+def install_and_start_helper_service(exe_path: Path) -> tuple[bool, str]:
+    """Install (or update) and start the ModBoxVPNHelper Windows service via sc.exe."""
+    if os.name != "nt":
+        return False, "Windows only."
+
+    exe = Path(exe_path).resolve()
+    if not exe.exists() or not exe.is_file():
+        return False, f"Executable not found: {exe}"
+
+    bin_path = f'"{exe}" --helper-service'
+    cflags = CREATE_NO_WINDOW
+
+    def _sc(args: list[str], timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["sc.exe", *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=cflags,
+        )
+
+    def _sc_err(res: subprocess.CompletedProcess[str]) -> str:
+        out = (res.stdout or "").strip()
+        err = (res.stderr or "").strip()
+        parts = [p for p in (out, err) if p]
+        return " | ".join(parts) if parts else f"sc.exe exited with code {res.returncode}"
+
+    def _is_marked_for_delete(res: subprocess.CompletedProcess[str]) -> bool:
+        combined = f"{res.stdout or ''} {res.stderr or ''}".lower()
+        return res.returncode == 1072 or "1072" in combined or "marked for deletion" in combined
+
+    def _norm_bin(val: str) -> str:
+        return re.sub(r"\s+", " ", (val or "").strip()).lower()
+
+    def _query_state() -> str:
+        q = _sc(["query", SERVICE_NAME])
+        if q.returncode != 0:
+            return "MISSING"
+        for ln in (q.stdout or "").splitlines():
+            if "STATE" in ln.upper():
+                upper = ln.upper()
+                if "RUNNING" in upper:
+                    return "RUNNING"
+                if "STOPPED" in upper:
+                    return "STOPPED"
+                if "STOP_PENDING" in upper:
+                    return "STOP_PENDING"
+                if "START_PENDING" in upper:
+                    return "START_PENDING"
+        return "UNKNOWN"
+
+    def _query_bin_path() -> str:
+        qc = _sc(["qc", SERVICE_NAME])
+        if qc.returncode != 0:
+            return ""
+        for ln in (qc.stdout or "").splitlines():
+            if "BINARY_PATH_NAME" in ln.upper() and ":" in ln:
+                return ln.split(":", 1)[1].strip()
+        return ""
+
+    try:
+        state = _query_state()
+        if state != "MISSING":
+            cur_bin = _query_bin_path()
+            wrong_bin = _norm_bin(cur_bin) != _norm_bin(bin_path)
+            if wrong_bin or state == "STOP_PENDING":
+                if state != "STOPPED":
+                    _sc(["stop", SERVICE_NAME])
+                    stop_deadline = time.monotonic() + 8.0
+                    while time.monotonic() < stop_deadline:
+                        state = _query_state()
+                        if state in ("STOPPED", "MISSING"):
+                            break
+                        time.sleep(0.3)
+
+            if state != "MISSING":
+                cfg_res = _sc(
+                    [
+                        "config",
+                        SERVICE_NAME,
+                        "binPath=",
+                        bin_path,
+                        "start=",
+                        "auto",
+                        "DisplayName=",
+                        "ModBox VPN Helper Service",
+                    ]
+                )
+                if cfg_res.returncode != 0:
+                    if _is_marked_for_delete(cfg_res):
+                        del_deadline = time.monotonic() + 5.0
+                        created = False
+                        last_create_res: subprocess.CompletedProcess[str] | None = None
+                        while time.monotonic() < del_deadline:
+                            time.sleep(0.4)
+                            cr = _sc(
+                                [
+                                    "create",
+                                    SERVICE_NAME,
+                                    "binPath=",
+                                    bin_path,
+                                    "start=",
+                                    "auto",
+                                    "DisplayName=",
+                                    "ModBox VPN Helper Service",
+                                ]
+                            )
+                            last_create_res = cr
+                            if cr.returncode == 0:
+                                created = True
+                                break
+                            if not _is_marked_for_delete(cr):
+                                return False, f"Failed to recreate {SERVICE_NAME}: {_sc_err(cr)}"
+                        if not created:
+                            err_detail = _sc_err(last_create_res) if last_create_res else _sc_err(cfg_res)
+                            return False, f"Service {SERVICE_NAME} is marked for deletion: {err_detail}"
+                    else:
+                        return False, f"Failed to configure {SERVICE_NAME}: {_sc_err(cfg_res)}"
+        else:
+            cr = _sc(
+                [
+                    "create",
+                    SERVICE_NAME,
+                    "binPath=",
+                    bin_path,
+                    "start=",
+                    "auto",
+                    "DisplayName=",
+                    "ModBox VPN Helper Service",
+                ]
+            )
+            if cr.returncode != 0:
+                return False, f"Failed to create {SERVICE_NAME}: {_sc_err(cr)}"
+
+        _sc(["description", SERVICE_NAME, "Privileged TUN and WFP Kill Switch helper for ModBox VPN"])
+        _sc(["failure", SERVICE_NAME, "reset=", "86400", "actions=", "restart/3000/restart/5000/restart/10000"])
+
+        if _query_state() != "RUNNING":
+            st_res = _sc(["start", SERVICE_NAME])
+            if st_res.returncode != 0 and st_res.returncode != 1056 and "1056" not in f"{st_res.stdout} {st_res.stderr}":
+                return False, f"Failed to start {SERVICE_NAME}: {_sc_err(st_res)}"
+
+        client = HelperClient()
+        ready_deadline = time.monotonic() + 10.0
+        while time.monotonic() < ready_deadline:
+            if _query_state() == "RUNNING" or client.is_available():
+                return True, "ModBoxVPNHelper service is installed and running."
+            time.sleep(0.3)
+
+        final_state = _query_state()
+        return False, f"Timed out waiting for {SERVICE_NAME} to start (state={final_state})."
+    except Exception as exc:
+        return False, str(exc)
+
+
 def run_helper_service(base_dir: Path | None = None) -> int:
     """Entry point for `ModBoxVPN.exe --helper-service` (SCM or console fallback)."""
     resolved_base = (
@@ -1040,9 +1388,10 @@ def run_helper_service(base_dir: Path | None = None) -> int:
     # Register with Windows Service Control Manager (SCM); fall back to direct loop if not launched by SCM
     advapi = ctypes.WinDLL("advapi32", use_last_error=True)
     SERVICE_WIN32_OWN_PROCESS = 0x00000010
-    SERVICE_RUNNING = 0x00000004
-    SERVICE_STOP_PENDING = 0x00000003
     SERVICE_STOPPED = 0x00000001
+    SERVICE_START_PENDING = 0x00000002
+    SERVICE_STOP_PENDING = 0x00000003
+    SERVICE_RUNNING = 0x00000004
     SERVICE_ACCEPT_STOP = 0x00000001
     SERVICE_ACCEPT_SHUTDOWN = 0x00000004
     SERVICE_CONTROL_STOP = 0x00000001
@@ -1068,38 +1417,48 @@ def run_helper_service(base_dir: Path | None = None) -> int:
             ("lpServiceProc", SERVICE_MAIN_FUNC),
         ]
 
-    status_handle = [None]
+    advapi.RegisterServiceCtrlHandlerW.argtypes = [wintypes.LPCWSTR, HANDLER_FUNC]
+    advapi.RegisterServiceCtrlHandlerW.restype = wintypes.HANDLE
+    advapi.SetServiceStatus.argtypes = [wintypes.HANDLE, ctypes.POINTER(SERVICE_STATUS)]
+    advapi.SetServiceStatus.restype = wintypes.BOOL
+    advapi.StartServiceCtrlDispatcherW.argtypes = [ctypes.POINTER(SERVICE_TABLE_ENTRYW)]
+    advapi.StartServiceCtrlDispatcherW.restype = wintypes.BOOL
 
-    def _set_state(state: int, accepted: int = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) -> None:
+    status_handle: list[Any] = [None]
+
+    def _set_state(
+        state: int,
+        accepted: int = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+        check_point: int = 0,
+        wait_hint: int = 0,
+    ) -> None:
         if not status_handle[0]:
             return
-        st = SERVICE_STATUS(SERVICE_WIN32_OWN_PROCESS, state, accepted, 0, 0, 0, 0)
+        st = SERVICE_STATUS(SERVICE_WIN32_OWN_PROCESS, state, accepted, 0, 0, check_point, wait_hint)
         advapi.SetServiceStatus(status_handle[0], ctypes.byref(st))
 
     @HANDLER_FUNC
     def _ctrl_handler(ctrl: int) -> None:
         if ctrl in (SERVICE_CONTROL_STOP, SERVICE_CONTROL_SHUTDOWN):
-            _set_state(SERVICE_STOP_PENDING, 0)
+            _set_state(SERVICE_STOP_PENDING, accepted=0, check_point=1, wait_hint=5000)
             server.stop()
-            _set_state(SERVICE_STOPPED, 0)
+            _set_state(SERVICE_STOPPED, accepted=0, check_point=0, wait_hint=0)
 
     @SERVICE_MAIN_FUNC
     def _service_main(_argc: int, _argv: Any) -> None:
-        advapi.RegisterServiceCtrlHandlerW.argtypes = [wintypes.LPCWSTR, HANDLER_FUNC]
-        advapi.RegisterServiceCtrlHandlerW.restype = wintypes.HANDLE
         status_handle[0] = advapi.RegisterServiceCtrlHandlerW(SERVICE_NAME, _ctrl_handler)
-        _set_state(SERVICE_RUNNING)
+        _set_state(SERVICE_START_PENDING, accepted=0, check_point=1, wait_hint=3000)
+        _set_state(SERVICE_RUNNING, accepted=SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN, check_point=0, wait_hint=0)
         try:
             server.serve_forever()
         finally:
-            _set_state(SERVICE_STOPPED, 0)
+            _set_state(SERVICE_STOPPED, accepted=0, check_point=0, wait_hint=0)
 
+    null_proc = SERVICE_MAIN_FUNC()
     table = (SERVICE_TABLE_ENTRYW * 2)(
         SERVICE_TABLE_ENTRYW(SERVICE_NAME, _service_main),
-        SERVICE_TABLE_ENTRYW(None, SERVICE_MAIN_FUNC()),
+        SERVICE_TABLE_ENTRYW(None, null_proc),
     )
-    advapi.StartServiceCtrlDispatcherW.argtypes = [ctypes.POINTER(SERVICE_TABLE_ENTRYW)]
-    advapi.StartServiceCtrlDispatcherW.restype = wintypes.BOOL
     if not advapi.StartServiceCtrlDispatcherW(table):
         # ERROR_FAILED_SERVICE_CONTROLLER_CONNECT (1063) -> launched interactively
         try:

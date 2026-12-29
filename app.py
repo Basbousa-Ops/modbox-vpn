@@ -31,6 +31,19 @@ if len(sys.argv) >= 2 and sys.argv[1] == "--helper-service":
     sys.exit(_run_helper_service())
 
 
+if len(sys.argv) >= 2 and sys.argv[1] == "--install-helper-service":
+    from pathlib import Path as _Path
+    from core.helper_service import install_and_start_helper_service as _install_helper_service
+
+    _ok, _msg = _install_helper_service(_Path(sys.executable).resolve())
+    if not _ok:
+        try:
+            sys.stderr.write(f"{_msg}\n")
+        except Exception:
+            pass
+    sys.exit(0 if _ok else 1)
+
+
 if len(sys.argv) >= 2 and sys.argv[1] == "--cleanup-network":
     try:
         from pathlib import Path as _Path
@@ -680,9 +693,9 @@ def main() -> None:
             pass
 
     ctx.add_log_listener(_file_log_sink)
-    app_version = "1.3.15"
+    app_version = "1.3.16"
     try:
-        app_version = str(ctx.manifest.get("version") or "1.3.15")
+        app_version = str(ctx.manifest.get("version") or "1.3.16")
     except Exception:
         pass
     crash_reporter = init_crash_reporter(

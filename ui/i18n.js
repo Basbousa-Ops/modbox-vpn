@@ -37,9 +37,14 @@
       "status.init_error": "Initialization error",
 
       "admin.banner": "Running without Administrator privileges. TUN Mode & WFP Kill Switch require Admin rights.",
+      "admin.banner_helper": "Background Helper Service is not active. Enable it once for automatic TUN Mode & Kill Switch without Administrator prompts.",
+      "admin.install_helper": "Enable Service (One-Time)",
       "admin.relaunch": "Restart as Administrator",
       "admin.privileges": "Privileges",
       "admin.ok": "Administrator",
+      "admin.helper_ok": "Helper Service",
+      "admin.helper_installed": "Helper Service enabled! Administrator prompts will no longer appear.",
+      "admin.helper_install_failed": "Could not enable Helper Service.",
       "admin.user": "Standard User",
 
       "common.clear": "Clear",
@@ -450,6 +455,9 @@
       "upd.refreshed": "Refreshed",
       "upd.files_label": "files",
       "upd.file_label": "file",
+      "upd.banner_title": "New update available: v{version}",
+      "upd.banner_update_now": "Update Now",
+      "upd.banner_later": "Later",
 
       "modal.server.title": "Server Config Editor",
       "modal.server.edit_prefix": "Edit Server:",
@@ -540,9 +548,14 @@
       "status.init_error": "خطأ في التهيئة",
 
       "admin.banner": "يعمل التطبيق بدون صلاحيات المسؤول. وضع TUN ومفتاح الإيقاف التلقائي WFP يتطلبان صلاحيات المسؤول.",
+      "admin.banner_helper": "الخدمة المساعدة غير نشطة. قم بتفعيلها مرة واحدة لتشغيل وضع TUN ومفتاح الإيقاف بدون طلب صلاحيات المسؤول مستقبلاً.",
+      "admin.install_helper": "تفعيل الخدمة (مرة واحدة)",
       "admin.relaunch": "إعادة التشغيل كمسؤول",
       "admin.privileges": "الصلاحيات",
       "admin.ok": "مسؤول",
+      "admin.helper_ok": "الخدمة المساعدة",
+      "admin.helper_installed": "تم تفعيل الخدمة المساعدة بنجاح! لن تظهر رسالة طلب المسؤول مجدداً.",
+      "admin.helper_install_failed": "تعذر تفعيل الخدمة المساعدة.",
       "admin.user": "مستخدم عادي",
 
       "common.clear": "مسح",
@@ -953,6 +966,9 @@
       "upd.refreshed": "تم التحديث",
       "upd.files_label": "ملفات",
       "upd.file_label": "ملف",
+      "upd.banner_title": "يتوفر تحديث جديد: v{version}",
+      "upd.banner_update_now": "تحديث الآن",
+      "upd.banner_later": "لاحقاً",
 
       "modal.server.title": "محرر إعداد الخادم",
       "modal.server.edit_prefix": "تعديل الخادم:",

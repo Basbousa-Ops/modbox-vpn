@@ -382,8 +382,8 @@ class UpdaterModule(BaseModule):
             except Exception:
                 pass
         if self.ctx.registry:
-            return str(self.ctx.registry.get_manifest().get("version") or "1.3.15")
-        return "1.3.15"
+            return str(self.ctx.registry.get_manifest().get("version") or "1.3.16")
+        return "1.3.16"
 
     def _find_usque_path(self) -> Path | None:
         return find_usque_binary(self.ctx.base_dir, self.ctx.data_dir)
@@ -992,10 +992,26 @@ $LaunchExe = {ps_quote(str(launch_exe))}
 $LaunchArgs = {args_literal}
 $LogFile = {ps_quote(str(log_path))}
 $Backup = Join-Path (Split-Path -Parent $Stage) 'rollback_backup'
+$SvcName = 'ModBoxVPNHelper'
+$IsPortable = Test-Path (Join-Path $Target 'portable.txt')
+$IsFrozenExe = [System.IO.Path]::GetFileName($LaunchExe).ToLowerInvariant() -eq 'modboxvpn.exe'
+$HadHelperService = $false
 
 function Log-Upd($msg) {{
   $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
   Add-Content -Path $LogFile -Value "[$ts] [APP-UPDATER] $msg" -ErrorAction SilentlyContinue
+}}
+
+function Start-RelaunchedApp {{
+  if ($LaunchArgs.Count -gt 0) {{
+    Start-Process -FilePath $LaunchExe -ArgumentList $LaunchArgs -WorkingDirectory $Target
+  }} else {{
+    try {{
+      Start-Process -FilePath 'explorer.exe' -ArgumentList @('"' + $LaunchExe + '"')
+    }} catch {{
+      Start-Process -FilePath $LaunchExe -WorkingDirectory $Target
+    }}
+  }}
 }}
 
 try {{
@@ -1008,6 +1024,29 @@ try {{
     Stop-Process -Id $OldPid -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 600
   }}
+
+  if (-not $IsPortable -and ($IsFrozenExe -or (Test-Path (Join-Path $Target 'ModBoxVPN.exe')))) {{
+    $svc = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
+    $HadHelperService = ($null -ne $svc)
+    if ($svc -and $svc.Status -ne 'Stopped') {{
+      Log-Upd "Stopping $SvcName service before file copy..."
+      & sc.exe stop $SvcName | Out-Null
+      for ($s = 0; $s -lt 24; $s++) {{
+        Start-Sleep -Milliseconds 350
+        $svc = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
+        if (-not $svc -or $svc.Status -eq 'Stopped') {{ break }}
+      }}
+    }}
+    try {{
+      $helperProcs = Get-CimInstance Win32_Process -Filter "Name = 'ModBoxVPN.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {{ $_.CommandLine -and $_.CommandLine -match '--helper-service' }}
+      foreach ($hp in $helperProcs) {{
+        Log-Upd "Stopping lingering helper process PID $($hp.ProcessId)..."
+        Stop-Process -Id $hp.ProcessId -Force -ErrorAction SilentlyContinue
+      }}
+    }} catch {{}}
+  }}
+
   Start-Sleep -Milliseconds 400
 
   if (Test-Path $Backup) {{ Remove-Item -Recurse -Force $Backup -ErrorAction SilentlyContinue }}
@@ -1052,12 +1091,36 @@ try {{
     }}
   }}
 
-  Log-Upd "In-place app update completed successfully. Relaunching ModBox VPN..."
-  if ($LaunchArgs.Count -gt 0) {{
-    Start-Process -FilePath $LaunchExe -ArgumentList $LaunchArgs -WorkingDirectory $Target
-  }} else {{
-    Start-Process -FilePath $LaunchExe -WorkingDirectory $Target
+  if (-not $IsPortable -and $IsFrozenExe -and (Test-Path (Join-Path $Target 'ModBoxVPN.exe'))) {{
+    try {{
+      $TargetExe = Join-Path $Target 'ModBoxVPN.exe'
+      $BinPathArg = '\"' + ($TargetExe -replace '"', '') + '\" --helper-service'
+      $existingSvc = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
+      if ($existingSvc) {{
+        Log-Upd "Updating $SvcName service configuration..."
+        & sc.exe config $SvcName binPath= $BinPathArg start= auto DisplayName= "ModBox VPN Helper Service" | Out-Null
+      }} else {{
+        Log-Upd "Installing $SvcName service..."
+        & sc.exe create $SvcName binPath= $BinPathArg start= auto DisplayName= "ModBox VPN Helper Service" | Out-Null
+      }}
+      & sc.exe description $SvcName "Privileged TUN and WFP Kill Switch helper for ModBox VPN" | Out-Null
+      & sc.exe failure $SvcName reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Null
+      & sc.exe start $SvcName | Out-Null
+      for ($w = 0; $w -lt 20; $w++) {{
+        Start-Sleep -Milliseconds 350
+        $chkSvc = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
+        if ($chkSvc -and $chkSvc.Status -eq 'Running') {{
+          Log-Upd "$SvcName service is Running."
+          break
+        }}
+      }}
+    }} catch {{
+      Log-Upd "WARNING: Failed to configure/start $SvcName service: $($_.Exception.Message)"
+    }}
   }}
+
+  Log-Upd "In-place app update completed successfully. Relaunching ModBox VPN..."
+  Start-RelaunchedApp
   Start-Sleep -Seconds 2
   Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force $Backup -ErrorAction SilentlyContinue
@@ -1076,12 +1139,11 @@ try {{
       }}
     }}
   }} catch {{}}
+  if ($HadHelperService -and -not $IsPortable) {{
+    try {{ & sc.exe start $SvcName | Out-Null }} catch {{}}
+  }}
   if (Test-Path $LaunchExe) {{
-    if ($LaunchArgs.Count -gt 0) {{
-      Start-Process -FilePath $LaunchExe -ArgumentList $LaunchArgs -WorkingDirectory $Target -ErrorAction SilentlyContinue
-    }} else {{
-      Start-Process -FilePath $LaunchExe -WorkingDirectory $Target -ErrorAction SilentlyContinue
-    }}
+    try {{ Start-RelaunchedApp }} catch {{}}
   }}
 }}
 """
@@ -1270,11 +1332,12 @@ try {{
                     self.ctx.runner.disconnect()
                     time.sleep(0.4)
 
+                target_dir = self.ctx.base_dir.resolve()
                 launch_exe = Path(sys.executable).resolve()
                 launch_args = [] if is_frozen else [str((self.ctx.base_dir / "app.py").resolve())]
                 ps_script = self._build_windows_apply_script(
                     stage_root=payload_root,
-                    target_dir=self.ctx.base_dir.resolve(),
+                    target_dir=target_dir,
                     pid=os.getpid(),
                     launch_exe=launch_exe,
                     launch_args=launch_args,
@@ -1286,33 +1349,77 @@ try {{
                 if os.name == "nt":
                     ps_exe = _resolve_powershell_exe()
                     apply_log_path = stage_parent / "apply_update.log"
-                    with apply_log_path.open("ab") as log_fh:
-                        proc = subprocess.Popen(
-                            [
-                                ps_exe,
-                                "-NoProfile",
-                                "-ExecutionPolicy",
-                                "Bypass",
-                                "-WindowStyle",
-                                "Hidden",
-                                "-File",
-                                str(script_path),
-                            ],
-                            stdin=subprocess.DEVNULL,
-                            stdout=log_fh,
-                            stderr=subprocess.STDOUT,
-                            creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
-                            close_fds=False,
+
+                    try:
+                        currently_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+                    except Exception:
+                        currently_admin = False
+
+                    needs_elevation = False
+                    if not currently_admin:
+                        target_writable = False
+                        probe = target_dir / f".modbox_write_probe_{os.getpid()}"
+                        try:
+                            probe.write_bytes(b"")
+                            probe.unlink(missing_ok=True)
+                            target_writable = True
+                        except OSError:
+                            target_writable = False
+                        is_portable = (target_dir / "portable.txt").exists()
+                        needs_elevation = (not target_writable) or (is_frozen and not is_portable)
+
+                    if needs_elevation:
+                        ps_args = (
+                            f'-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{script_path}"'
                         )
-                    if proc is not None and hasattr(proc, "poll"):
-                        time.sleep(0.25)
-                        rc = proc.poll()
-                        if rc is not None and rc != 0:
-                            self.ctx.emit_log("ERROR", f"Updater helper exited immediately with code {rc}.")
+                        rc = int(
+                            ctypes.windll.shell32.ShellExecuteW(
+                                None,
+                                "runas",
+                                ps_exe,
+                                ps_args,
+                                str(stage_parent),
+                                0,
+                            )
+                        )
+                        if rc <= 32:
+                            self.ctx.emit_log(
+                                "ERROR",
+                                f"Elevated update launch cancelled or failed (ShellExecuteW code {rc}).",
+                            )
                             return {
                                 "ok": False,
-                                "error": f"Updater process exited immediately (code {rc}). Check {apply_log_path}.",
+                                "error": f"Administrator permission is required to complete the update (UAC cancelled or failed, code {rc}).",
                             }
+                    else:
+                        with apply_log_path.open("ab") as log_fh:
+                            proc = subprocess.Popen(
+                                [
+                                    ps_exe,
+                                    "-NoProfile",
+                                    "-ExecutionPolicy",
+                                    "Bypass",
+                                    "-WindowStyle",
+                                    "Hidden",
+                                    "-File",
+                                    str(script_path),
+                                ],
+                                stdin=subprocess.DEVNULL,
+                                stdout=log_fh,
+                                stderr=subprocess.STDOUT,
+                                creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+                                close_fds=False,
+                            )
+                        if proc is not None and hasattr(proc, "poll"):
+                            time.sleep(0.25)
+                            rc = proc.poll()
+                            if rc is not None and rc != 0:
+                                self.ctx.emit_log("ERROR", f"Updater helper exited immediately with code {rc}.")
+                                return {
+                                    "ok": False,
+                                    "error": f"Updater process exited immediately (code {rc}). Check {apply_log_path}.",
+                                }
+
                     bridge = getattr(self.ctx, "api_bridge", None)
                     if bridge and hasattr(bridge, "quit_app"):
                         threading.Timer(0.8, bridge.quit_app).start()

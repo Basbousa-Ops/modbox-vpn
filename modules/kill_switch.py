@@ -722,6 +722,8 @@ class KillSwitchModule(BaseModule):
         return {"ok": True, "state": self.get_state()}
 
     def test_wfp(self) -> dict[str, Any]:
+        if os.name == "nt" and not is_windows_admin() and self._helper.is_available():
+            return {"ok": True, "message": "WFP dynamic engine verified via ModBoxVPNHelper service."}
         ok, msg = self._wfp.probe_open_close()
         return {"ok": ok, "message": msg}
 

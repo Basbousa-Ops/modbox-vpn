@@ -1,6 +1,6 @@
 ; ModBox VPN Windows Installer (Inno Setup 6)
 #define MyAppName "ModBox VPN"
-#define MyAppVersion "1.3.15"
+#define MyAppVersion "1.3.16"
 #define MyAppPublisher "ModBox"
 #define MyAppExeName "ModBoxVPN.exe"
 #define MyAppMutex "Local\ModBoxVPN_SingleInstance_v1"
@@ -66,6 +66,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 ; Install and start hardened ModBoxVPNHelper Windows service (LocalSystem)
 Filename: "sc.exe"; Parameters: "create ModBoxVPNHelper binPath= ""\""{app}\{#MyAppExeName}\"" --helper-service"" start= auto DisplayName= ""ModBox VPN Helper Service"""; Flags: runhidden waituntilterminated
 Filename: "sc.exe"; Parameters: "description ModBoxVPNHelper ""Privileged TUN and WFP Kill Switch helper for ModBox VPN"""; Flags: runhidden waituntilterminated
+Filename: "sc.exe"; Parameters: "failure ModBoxVPNHelper reset= 86400 actions= restart/3000/restart/5000/restart/10000"; Flags: runhidden waituntilterminated
 Filename: "sc.exe"; Parameters: "start ModBoxVPNHelper"; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent shellexec
 
@@ -129,6 +130,7 @@ var
   PsScript: String;
 begin
   Exec('sc.exe', 'stop ModBoxVPNHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('powershell.exe', '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "for ($i=0; $i -lt 15; $i++) { $s = Get-Service -Name ''ModBoxVPNHelper'' -ErrorAction SilentlyContinue; if (-not $s -or $s.Status -eq ''Stopped'') { break }; Start-Sleep -Milliseconds 350 }"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('sc.exe', 'delete ModBoxVPNHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM ModBoxVPN.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM sing-box.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

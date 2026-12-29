@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
@@ -16,6 +17,7 @@ from xml.sax.saxutils import escape as xml_escape
 from PIL import Image, ImageDraw
 import pystray
 
+from core.helper_service import HelperClient, install_and_start_helper_service
 from core.storage import JsonStore
 from modules.base import BaseModule
 
@@ -472,9 +474,25 @@ class WindowsIntegrationModule(BaseModule):
             except OSError:
                 pass
 
+    def _is_portable_mode(self) -> bool:
+        return (self.ctx.base_dir / "portable.txt").exists()
+
+    def _is_helper_available(self) -> bool:
+        if os.name != "nt":
+            return False
+        runner = getattr(self.ctx, "runner", None)
+        if runner is not None and hasattr(runner, "is_helper_available"):
+            try:
+                return bool(runner.is_helper_available())
+            except Exception:
+                return False
+        return HelperClient().is_available()
+
     def get_settings(self) -> dict[str, Any]:
         data = self.store.load()
         data["is_admin"] = is_admin()
+        data["helper_service_available"] = self._is_helper_available()
+        data["portable_mode"] = self._is_portable_mode()
         data["smart_dns_policy_active"] = is_smart_name_resolution_disabled()
         return data
 
@@ -518,6 +536,78 @@ class WindowsIntegrationModule(BaseModule):
             self._set_prevent_sleep(cur["prevent_sleep"])
         return {"ok": True, "message": " ".join(messages), "data": self.get_settings()}
 
+    def install_helper_service(self) -> dict[str, Any]:
+        if os.name != "nt":
+            return {"ok": False, "helper_service_available": False, "error": "Windows only."}
+        if self._is_portable_mode():
+            return {
+                "ok": False,
+                "helper_service_available": False,
+                "portable_mode": True,
+                "error": "Portable mode does not install Windows services. Use Restart as Administrator instead.",
+            }
+        runner = getattr(self.ctx, "runner", None)
+        if HelperClient().is_available():
+            if runner is not None and hasattr(runner, "invalidate_helper_cache"):
+                runner.invalidate_helper_cache()
+            return {
+                "ok": True,
+                "helper_service_available": True,
+                "message": "ModBoxVPNHelper service is already running.",
+            }
+        if is_admin():
+            target_exe = Path(sys.executable).resolve()
+            ok, msg = install_and_start_helper_service(target_exe)
+            if ok and runner is not None and hasattr(runner, "invalidate_helper_cache"):
+                runner.invalidate_helper_cache()
+            if ok:
+                return {"ok": True, "helper_service_available": True, "message": msg}
+            return {"ok": False, "helper_service_available": False, "error": msg}
+
+        if not getattr(sys, "frozen", False):
+            return {
+                "ok": False,
+                "helper_service_available": False,
+                "error": "Helper service installation requires the installed ModBoxVPN.exe build (or run as Administrator in dev mode).",
+            }
+
+        target_exe = Path(sys.executable).resolve()
+        rc = int(
+            ctypes.windll.shell32.ShellExecuteW(
+                None,
+                "runas",
+                str(target_exe),
+                "--install-helper-service",
+                str(self.ctx.base_dir),
+                0,
+            )
+        )
+        if rc <= 32:
+            return {
+                "ok": False,
+                "helper_service_available": False,
+                "error": f"UAC elevation cancelled or failed (code {rc}).",
+            }
+
+        deadline = time.monotonic() + 12.0
+        client = HelperClient()
+        while time.monotonic() < deadline:
+            if client.is_available():
+                if runner is not None and hasattr(runner, "invalidate_helper_cache"):
+                    runner.invalidate_helper_cache()
+                return {
+                    "ok": True,
+                    "helper_service_available": True,
+                    "message": "ModBoxVPNHelper service installed and running.",
+                }
+            time.sleep(0.4)
+
+        return {
+            "ok": False,
+            "helper_service_available": False,
+            "error": "ModBoxVPNHelper service did not respond within 12 seconds after elevation.",
+        }
+
     def relaunch_as_admin(self) -> dict[str, Any]:
         if os.name != "nt":
             return {"ok": False, "error": "Windows only."}
@@ -544,6 +634,8 @@ class WindowsIntegrationModule(BaseModule):
         return {
             "enabled": True,
             "is_admin": is_admin(),
+            "helper_service_available": self._is_helper_available(),
+            "portable_mode": self._is_portable_mode(),
             "auto_start": data.get("auto_start", False),
             "smart_dns_policy_active": is_smart_name_resolution_disabled(),
         }
@@ -553,4 +645,5 @@ class WindowsIntegrationModule(BaseModule):
             "win_get_settings": self.get_settings,
             "win_save_settings": self.save_settings,
             "win_relaunch_admin": self.relaunch_as_admin,
+            "win_install_helper_service": self.install_helper_service,
         }

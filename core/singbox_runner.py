@@ -363,13 +363,18 @@ class SingboxRunner:
         self._helper_managed: bool = False
         self._helper_avail_cache: tuple[float, bool] | None = None
 
+    def invalidate_helper_cache(self) -> None:
+        self._helper_avail_cache = None
+
     def is_helper_available(self) -> bool:
         if os.name != "nt":
             return False
         now = time.monotonic()
         cached = self._helper_avail_cache
-        if cached is not None and (now - cached[0]) < 3.0:
-            return cached[1]
+        if cached is not None:
+            ttl = 3.0 if cached[1] else 0.75
+            if (now - cached[0]) < ttl:
+                return cached[1]
         avail = self._helper.is_available()
         self._helper_avail_cache = (now, avail)
         return avail
@@ -926,7 +931,10 @@ class SingboxRunner:
                     ready = self._wait_until_ready(h_proc, clash_port, clash_secret, timeout=ready_timeout)
                     if ready and not self._stopping_event.is_set():
                         if engine.get("bypass_lan", True):
-                            self._apply_windows_mdns_routes(runtime["tun_interface_name"])
+                            # Helper runs as LocalSystem and handles mDNS route pinning directly;
+                            # skip local netsh calls when non-admin to avoid spurious permission errors.
+                            if _is_windows_admin():
+                                self._apply_windows_mdns_routes(runtime["tun_interface_name"])
                             self._write_session_marker(True, runtime["tun_interface_name"], self._mdns_routes)
                         else:
                             self._write_session_marker(True, runtime["tun_interface_name"])

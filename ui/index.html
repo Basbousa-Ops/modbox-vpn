@@ -14,7 +14,7 @@
         <div class="brand-logo">M</div>
         <div class="brand-meta">
           <div class="brand-title" id="app-name">ModBox VPN</div>
-          <div class="brand-sub ltr-val" id="core-ver">v1.3.15</div>
+          <div class="brand-sub ltr-val" id="core-ver">v1.3.16</div>
         </div>
       </div>
 
@@ -31,8 +31,11 @@
     <!-- Main workspace -->
     <div class="main">
       <div class="admin-banner hidden" id="admin-banner">
-        <span data-i18n="admin.banner">Running without Administrator privileges. TUN Mode &amp; WFP Kill Switch require Admin rights.</span>
-        <button class="btn sm primary" id="btn-relaunch-admin" data-i18n="admin.relaunch">Restart as Administrator</button>
+        <span id="admin-banner-text" data-i18n="admin.banner_helper">Background Helper Service is not active. Enable it once for automatic TUN Mode &amp; Kill Switch without Administrator prompts.</span>
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; flex-shrink:0;">
+          <button class="btn sm primary" id="btn-install-helper" type="button" data-i18n="admin.install_helper">Enable Service (One-Time)</button>
+          <button class="btn sm" id="btn-relaunch-admin" type="button" data-i18n="admin.relaunch">Restart as Administrator</button>
+        </div>
       </div>
 
       <div class="update-banner hidden" id="update-banner" role="status">
@@ -853,7 +856,7 @@
               <div class="about-grid">
                 <div class="stat-card">
                   <div class="stat-label" data-i18n="settings.about.version">App Version</div>
-                  <div class="stat-value mono ltr-val" id="about-app-ver" style="font-size:15px;">v1.3.15</div>
+                  <div class="stat-value mono ltr-val" id="about-app-ver" style="font-size:15px;">v1.3.16</div>
                 </div>
                 <div class="stat-card">
                   <div class="stat-label" data-i18n="settings.about.core">Core Engine</div>
@@ -871,7 +874,11 @@
           <div class="card settings-pane hidden" id="set-windows">
             <div class="card-title">
               <span data-i18n="win.title">Windows Integration</span>
-              <button class="btn sm" id="btn-win-relaunch" data-i18n="admin.relaunch">Restart as Administrator</button>
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <span class="pill ok hidden" id="win-priv-pill"></span>
+                <button class="btn sm primary" id="btn-win-install-helper" type="button" data-i18n="admin.install_helper">Enable Service (One-Time)</button>
+                <button class="btn sm" id="btn-win-relaunch" type="button" data-i18n="admin.relaunch">Restart as Administrator</button>
+              </div>
             </div>
             <div id="win-settings-body">
               <div class="toggle-row">
@@ -1074,7 +1081,7 @@
               <div class="grid-2" style="margin-bottom:16px;">
                 <div class="stat-card" style="border-color:rgba(229,184,75,0.4);">
                   <div class="stat-label" data-i18n="upd.app_title">ModBox VPN App (GitHub Releases)</div>
-                  <div class="stat-value mono ltr-val" id="upd-app-ver" style="font-size:18px;">v1.3.15</div>
+                  <div class="stat-value mono ltr-val" id="upd-app-ver" style="font-size:18px;">v1.3.16</div>
                   <div class="stat-sub" id="upd-app-sub" data-i18n="upd.app_sub_default">Automatic official GitHub Releases</div>
                   <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">
                     <button class="btn sm primary" id="btn-upd-app" data-i18n="upd.app_btn">Check &amp; Update App</button>

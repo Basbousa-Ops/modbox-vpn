@@ -3,7 +3,7 @@
 "use strict";
 
 const MAX_LOG_LINES = 600;
-const APP_VERSION = "1.3.15";
+const APP_VERSION = "1.3.16";
 
 const t = (key, fallback) => (window.I18N ? window.I18N.t(key, fallback) : (fallback || key));
 
@@ -28,6 +28,8 @@ const state = {
   appVersion: APP_VERSION,
   coreVersion: "sing-box",
   isAdmin: false,
+  helperAvailable: false,
+  portableMode: false,
   modules: [],
   profilesData: { profiles: [], subscriptions: [], selected_id: null },
   settings: null,
@@ -198,11 +200,70 @@ function isLogsViewVisible() {
 
 /* ---------------- Localization & RTL ---------------- */
 
+function hasPrivilegedAccess() {
+  return Boolean(state.isAdmin || state.helperAvailable);
+}
+
+function syncPrivilegeUi() {
+  const priv = hasPrivilegedAccess();
+  document.getElementById("admin-banner")?.classList.toggle("hidden", priv);
+
+  const bannerText = document.getElementById("admin-banner-text");
+  const bannerKey = state.portableMode ? "admin.banner" : "admin.banner_helper";
+  if (bannerText) {
+    bannerText.setAttribute("data-i18n", bannerKey);
+    bannerText.textContent = t(bannerKey);
+  }
+
+  const installBtn = document.getElementById("btn-install-helper");
+  const relaunchBtn = document.getElementById("btn-relaunch-admin");
+  if (installBtn) {
+    installBtn.classList.toggle("hidden", !!state.portableMode);
+    installBtn.classList.add("primary");
+  }
+  if (relaunchBtn) {
+    relaunchBtn.classList.toggle("primary", !!state.portableMode);
+  }
+
+  const winInstallBtn = document.getElementById("btn-win-install-helper");
+  const winRelaunchBtn = document.getElementById("btn-win-relaunch");
+  const winPrivPill = document.getElementById("win-priv-pill");
+  if (priv) {
+    winInstallBtn?.classList.add("hidden");
+    winRelaunchBtn?.classList.add("hidden");
+    if (winPrivPill) {
+      winPrivPill.classList.remove("hidden");
+      const label = state.isAdmin ? t("admin.ok") : t("admin.helper_ok");
+      winPrivPill.innerHTML = `${esc(label)} <span class="admin-ok-icon">${ICON_CHECK}</span>`;
+    }
+  } else {
+    winPrivPill?.classList.add("hidden");
+    if (state.portableMode) {
+      winInstallBtn?.classList.add("hidden");
+      if (winRelaunchBtn) {
+        winRelaunchBtn.classList.remove("hidden");
+        winRelaunchBtn.classList.add("primary");
+      }
+    } else {
+      if (winInstallBtn) {
+        winInstallBtn.classList.remove("hidden");
+        winInstallBtn.classList.add("primary");
+      }
+      if (winRelaunchBtn) {
+        winRelaunchBtn.classList.remove("hidden");
+        winRelaunchBtn.classList.remove("primary");
+      }
+    }
+  }
+}
+
 function updateAdminFooterText() {
   const el = document.getElementById("side-admin");
   if (!el) return;
   if (state.isAdmin) {
     el.innerHTML = `${esc(t("admin.privileges"))}: ${esc(t("admin.ok"))} <span class="admin-ok-icon">${ICON_CHECK}</span>`;
+  } else if (state.helperAvailable) {
+    el.innerHTML = `${esc(t("admin.privileges"))}: ${esc(t("admin.helper_ok"))} <span class="admin-ok-icon">${ICON_CHECK}</span>`;
   } else {
     el.textContent = `${t("admin.privileges")}: ${t("admin.user")}`;
   }
@@ -252,6 +313,7 @@ async function applyLanguage(pref, { persist = true, silent = false } = {}) {
   state.lastLanSig = null;
   state.lastUpdateBannerSig = null;
 
+  syncPrivilegeUi();
   updateAdminFooterText();
   syncLanguageControls();
   renderUpdateBanner();
@@ -2733,6 +2795,16 @@ async function refreshSettings() {
       if (smhnrDesc) {
         smhnrDesc.textContent = w.smart_dns_policy_active ? t("win.smhnr_desc_on") : t("win.smhnr_desc_off");
       }
+      const nextAdmin = w.is_admin !== undefined ? !!w.is_admin : state.isAdmin;
+      const nextHelper = w.helper_service_available !== undefined ? !!w.helper_service_available : state.helperAvailable;
+      const nextPortable = w.portable_mode !== undefined ? !!w.portable_mode : state.portableMode;
+      if (nextAdmin !== state.isAdmin || nextHelper !== state.helperAvailable || nextPortable !== state.portableMode) {
+        state.isAdmin = nextAdmin;
+        state.helperAvailable = nextHelper;
+        state.portableMode = nextPortable;
+        syncPrivilegeUi();
+        updateAdminFooterText();
+      }
     }
   }
 
@@ -3090,6 +3162,26 @@ function bindEvents() {
         await pollTick();
       }
     })
+  );
+
+  const handleInstallHelper = async () => {
+    if (!isModuleLoaded("windows_integration")) return;
+    const res = await callMod("win_install_helper_service");
+    if (res && res.ok) {
+      state.helperAvailable = res.helper_service_available !== undefined ? !!res.helper_service_available : true;
+      syncPrivilegeUi();
+      updateAdminFooterText();
+      toast(res.message || t("admin.helper_installed"));
+      await pollTick();
+    } else {
+      toast((res && res.error) || t("admin.helper_install_failed"), true);
+    }
+  };
+  document.getElementById("btn-install-helper")?.addEventListener("click", (ev) =>
+    withBusy(ev.currentTarget, handleInstallHelper, 20000)
+  );
+  document.getElementById("btn-win-install-helper")?.addEventListener("click", (ev) =>
+    withBusy(ev.currentTarget, handleInstallHelper, 20000)
   );
 
   document.getElementById("btn-relaunch-admin")?.addEventListener("click", async () => {
@@ -3770,12 +3862,22 @@ async function pollTick() {
   try {
     state.status = await api().get_status();
     if (document.hidden) return;
+    const st = state.status || {};
+    const nextAdmin = st.is_admin !== undefined ? !!st.is_admin : state.isAdmin;
+    const nextHelper = st.helper_service_available !== undefined ? !!st.helper_service_available : state.helperAvailable;
+    const nextPortable = st.portable_mode !== undefined ? !!st.portable_mode : state.portableMode;
+    if (nextAdmin !== state.isAdmin || nextHelper !== state.helperAvailable || nextPortable !== state.portableMode) {
+      state.isAdmin = nextAdmin;
+      state.helperAvailable = nextHelper;
+      state.portableMode = nextPortable;
+      syncPrivilegeUi();
+      updateAdminFooterText();
+    }
     renderUpdateBanner();
 
     if (state.activeTab === "tab-dashboard") {
       renderDashboard();
     } else {
-      const st = state.status || {};
       const connected = !!st.connected;
       const connecting = !connected && (!!state.localConnecting || !!st.connecting || st.state === "connecting");
       updateSidebarStatusDot(connected, connecting, !connected && !connecting && !!st.last_error);
@@ -3856,6 +3958,8 @@ async function init() {
     state.appVersion = boot.version || APP_VERSION;
     state.coreVersion = boot.core_version || "sing-box";
     state.isAdmin = !!boot.is_admin;
+    state.helperAvailable = !!boot.helper_service_available;
+    state.portableMode = !!boot.portable_mode;
     state.modules = boot.modules || [];
     state.settings = boot.settings || {};
     state.status = boot.status || {};
@@ -3881,7 +3985,7 @@ async function init() {
     const theme = (state.settings.ui && state.settings.ui.theme) || "obsidian-gold";
     document.body.dataset.theme = theme;
 
-    document.getElementById("admin-banner")?.classList.toggle("hidden", !!boot.is_admin);
+    syncPrivilegeUi();
     updateAdminFooterText();
     syncLanguageControls();
     renderUpdateBanner();
@@ -3935,6 +4039,7 @@ function initStandaloneFallback() {
   bindEvents();
   document.getElementById("admin-banner")?.classList.add("hidden");
   setTextIfChanged("core-ver", `v${APP_VERSION}`);
+  syncPrivilegeUi();
   updateAdminFooterText();
   syncLanguageControls();
   renderSidebar();
