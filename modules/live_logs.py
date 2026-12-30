@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from core.crash_reporter import report_error
+from core.singbox_runner import _is_wintun_busy_error
 from modules.base import BaseModule
 
 
@@ -74,9 +75,17 @@ class LiveLogsModule(BaseModule):
         self._on_log("SYSTEM", "Live Logs module initialized.")
 
     def _should_suppress_error_upload(self, clean: str, now_mono: float) -> bool:
+        runner = getattr(self.ctx, "runner", None)
+        if runner is not None and _is_wintun_busy_error(clean):
+            in_wintun_recovery = getattr(runner, "is_in_wintun_recovery", None)
+            if callable(in_wintun_recovery):
+                try:
+                    if in_wintun_recovery():
+                        return True
+                except Exception:
+                    pass
         if _MISSING_DEFAULT_IFACE_FRAGMENT not in clean.lower():
             return False
-        runner = getattr(self.ctx, "runner", None)
         if runner is not None:
             in_wake_grace = getattr(runner, "is_in_wake_grace", None)
             if callable(in_wake_grace):

@@ -1006,3 +1006,212 @@ def test_live_singbox_check_accepts_rotated_tun_interface_config(
     assert res.returncode == 0, (
         f"sing-box check failed for {rotated_name}: stdout={res.stdout!r}, stderr={res.stderr!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 9. Crash reporter suppression during Wintun self-healing recovery
+# ---------------------------------------------------------------------------
+
+
+def _attach_live_logs_spy(
+    runner: SingboxRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Any, list[dict[str, Any]]]:
+    import core.crash_reporter as cr
+    import modules.live_logs as ll
+
+    live_logs = ll.LiveLogsModule(runner.ctx, {})
+    live_logs.on_start()
+
+    uploaded: list[dict[str, Any]] = []
+    reporter = cr.CrashReporter(
+        data_dir=tmp_path / "crash_data",
+        ingest_url="https://example.invalid/ingest",
+        ingest_key="test-ingest-key",
+    )
+
+    def fake_upload_bytes(payload_bytes: bytes) -> bool:
+        uploaded.append(json.loads(payload_bytes.decode("utf-8")))
+        return True
+
+    monkeypatch.setattr(reporter, "_upload_bytes", fake_upload_bytes)
+    monkeypatch.setattr(
+        ll,
+        "report_error",
+        lambda *, summary, stacktrace="", recent_logs=None: reporter.report_error(
+            summary=summary,
+            stacktrace=stacktrace,
+            recent_logs=recent_logs,
+            upload_async=False,
+        ),
+    )
+    return live_logs, uploaded
+
+
+def test_wintun_recovery_suppresses_crash_report_on_attempt1_direct_spawn_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, _logs, fake_bin = _make_runner(tmp_path, tun_enabled=True)
+    live_logs, uploaded = _attach_live_logs_spy(runner, tmp_path, monkeypatch)
+
+    monkeypatch.setattr(sr.os, "name", "nt")
+    monkeypatch.setattr(sr, "_is_windows_admin", lambda: True)
+    monkeypatch.setattr(runner, "find_core_binary", lambda: fake_bin)
+    monkeypatch.setattr(runner, "validate_config", lambda _cfg: (True, "ok"))
+    monkeypatch.setattr(runner, "_pick_working_direct_dns", lambda: "udp://1.1.1.1")
+    monkeypatch.setattr(sr, "resolve_server_ipv4s", lambda _h: ["203.0.113.10"])
+    monkeypatch.setattr(sr, "resolve_server_ipv6s", lambda _h: [])
+    monkeypatch.setattr(sr, "_graceful_stop_process", lambda proc, timeout=3.5: proc.stop(0))
+    monkeypatch.setattr(runner._stopping_event, "wait", lambda _t=None: False)
+    monkeypatch.setattr(runner, "_cleanup_orphaned_singbox_processes", lambda exclude_pids=None: [])
+    monkeypatch.setattr(runner, "_cleanup_ghost_wintun_adapters", lambda interface_names=None: True)
+    monkeypatch.setattr(runner, "_apply_windows_mdns_routes", lambda _if: None)
+    monkeypatch.setattr(runner, "_cleanup_windows_mdns_routes", lambda: None)
+    monkeypatch.setattr(runner, "_watch_process", lambda _proc: None)
+    monkeypatch.setattr(runner, "_verify_tunnel_connectivity", lambda _p, _mp, timeout=6.0: (True, ""))
+
+    attempt_idx = [0]
+
+    def fake_spawn(_core: Path, _payload: bytes) -> _FakeProc:
+        idx = attempt_idx[0]
+        attempt_idx[0] += 1
+        if idx == 0:
+            return _FakeProc(stdout_lines=[LIVE_GHOST_FATAL], exit_rc=1)
+        return _FakeProc(stdout_lines=["INFO[0000] sing-box started"])
+
+    def fake_wait(proc: _FakeProc, *_a: Any, **_kw: Any) -> bool:
+        time.sleep(0.03)
+        return proc.poll() is None
+
+    monkeypatch.setattr(runner, "_spawn_core", fake_spawn)
+    monkeypatch.setattr(runner, "_wait_until_ready", fake_wait)
+
+    res = runner.connect(_sample_vless_profile())
+    assert res["ok"] is True
+    assert uploaded == []
+    assert runner.is_in_wintun_recovery() is False
+
+    err_entries = live_logs.get_logs(category="Errors")["entries"]
+    assert any("already exists" in e["message"].lower() for e in err_entries)
+
+    runner.disconnect()
+
+
+def test_wintun_recovery_suppresses_crash_report_on_attempt1_helper_managed_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, _logs, fake_bin = _make_runner(tmp_path, tun_enabled=True)
+    live_logs, uploaded = _attach_live_logs_spy(runner, tmp_path, monkeypatch)
+
+    monkeypatch.setattr(sr.os, "name", "nt")
+    monkeypatch.setattr(sr, "_is_windows_admin", lambda: False)
+    monkeypatch.setattr(runner, "find_core_binary", lambda: fake_bin)
+    monkeypatch.setattr(runner, "validate_config", lambda _cfg: (True, "ok"))
+    monkeypatch.setattr(runner, "_pick_working_direct_dns", lambda: "udp://1.1.1.1")
+    monkeypatch.setattr(sr, "resolve_server_ipv4s", lambda _h: ["203.0.113.10"])
+    monkeypatch.setattr(sr, "resolve_server_ipv6s", lambda _h: [])
+    monkeypatch.setattr(runner._stopping_event, "wait", lambda _t=None: False)
+    monkeypatch.setattr(runner, "is_helper_available", lambda: True)
+    monkeypatch.setattr(runner, "_apply_windows_mdns_routes", lambda _if: None)
+    monkeypatch.setattr(runner, "_cleanup_windows_mdns_routes", lambda: None)
+    monkeypatch.setattr(runner, "_watch_process", lambda _proc: None)
+    monkeypatch.setattr(runner, "_verify_tunnel_connectivity", lambda _p, _mp, timeout=6.0: (True, ""))
+
+    class _FakeHelper:
+        def __init__(self) -> None:
+            self.starts = 0
+
+        def start_core(self, _cfg: dict[str, Any], tun: bool = True, cleanup_wintun: bool = False) -> dict[str, Any]:
+            self.starts += 1
+            return {"ok": True, "pid": 88000 + self.starts}
+
+        def status(self) -> dict[str, Any]:
+            if self.starts == 1:
+                return {
+                    "ok": True,
+                    "running": False,
+                    "pid": 88001,
+                    "last_exit_code": 1,
+                    "recent_logs": [LIVE_GHOST_FATAL],
+                }
+            return {
+                "ok": True,
+                "running": True,
+                "pid": 88002,
+                "last_exit_code": None,
+                "recent_logs": ["INFO[0000] helper sing-box started"],
+            }
+
+        def stop_core(self) -> dict[str, Any]:
+            return {"ok": True}
+
+    runner._helper = _FakeHelper()  # type: ignore[assignment]
+    monkeypatch.setattr(
+        runner,
+        "_wait_until_ready",
+        lambda proc, *_a, **_kw: proc.poll() is None,
+    )
+
+    res = runner.connect(_sample_vless_profile())
+    assert res["ok"] is True
+    assert uploaded == []
+    assert runner.is_in_wintun_recovery() is False
+
+    err_entries = live_logs.get_logs(category="Errors")["entries"]
+    assert any("already exists" in e["message"].lower() for e in err_entries)
+
+    runner.disconnect()
+
+
+def test_wintun_recovery_reports_once_when_all_attempts_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, _logs, fake_bin = _make_runner(tmp_path, tun_enabled=True)
+    _live_logs, uploaded = _attach_live_logs_spy(runner, tmp_path, monkeypatch)
+
+    monkeypatch.setattr(sr.os, "name", "nt")
+    monkeypatch.setattr(sr, "_is_windows_admin", lambda: True)
+    monkeypatch.setattr(runner, "find_core_binary", lambda: fake_bin)
+    monkeypatch.setattr(runner, "validate_config", lambda _cfg: (True, "ok"))
+    monkeypatch.setattr(runner, "_pick_working_direct_dns", lambda: "udp://1.1.1.1")
+    monkeypatch.setattr(sr, "resolve_server_ipv4s", lambda _h: ["203.0.113.10"])
+    monkeypatch.setattr(sr, "resolve_server_ipv6s", lambda _h: [])
+    monkeypatch.setattr(sr, "_graceful_stop_process", lambda proc, timeout=3.5: proc.stop(0))
+    monkeypatch.setattr(runner._stopping_event, "wait", lambda _t=None: False)
+    monkeypatch.setattr(runner, "_cleanup_orphaned_singbox_processes", lambda exclude_pids=None: [])
+    monkeypatch.setattr(runner, "_cleanup_ghost_wintun_adapters", lambda interface_names=None: False)
+    monkeypatch.setattr(runner, "_cleanup_windows_mdns_routes", lambda: None)
+
+    def fake_spawn(_core: Path, _payload: bytes) -> _FakeProc:
+        return _FakeProc(stdout_lines=[LIVE_GHOST_FATAL], exit_rc=1)
+
+    def fake_wait(proc: _FakeProc, *_a: Any, **_kw: Any) -> bool:
+        time.sleep(0.03)
+        return proc.poll() is None
+
+    monkeypatch.setattr(runner, "_spawn_core", fake_spawn)
+    monkeypatch.setattr(runner, "_wait_until_ready", fake_wait)
+
+    res = runner.connect(_sample_vless_profile())
+    assert res["ok"] is False
+    assert runner.is_in_wintun_recovery() is False
+    assert len(uploaded) == 1
+    assert "already exists" in uploaded[0]["summary"].lower()
+    assert uploaded[0]["recent_logs"]
+
+
+def test_non_wintun_fatal_reports_normally_even_during_wintun_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, _logs, _fake_bin = _make_runner(tmp_path, tun_enabled=True)
+    _live_logs, uploaded = _attach_live_logs_spy(runner, tmp_path, monkeypatch)
+
+    runner._set_wintun_recovery_active(True)
+    try:
+        assert runner.is_in_wintun_recovery() is True
+        runner.ctx.emit_log("CORE", "FATAL[0001] parse config: invalid outbound type")
+    finally:
+        runner._set_wintun_recovery_active(False)
+
+    assert len(uploaded) == 1
+    assert "invalid outbound type" in uploaded[0]["summary"].lower()
+

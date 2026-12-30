@@ -424,6 +424,7 @@ class SingboxRunner:
         self._helper = HelperClient()
         self._helper_managed: bool = False
         self._helper_avail_cache: tuple[float, bool] | None = None
+        self._wintun_recovery_active: bool = False
 
     def invalidate_helper_cache(self) -> None:
         self._helper_avail_cache = None
@@ -893,6 +894,15 @@ class SingboxRunner:
         """Return True while system is suspended or within the post-wake grace window."""
         return self._suspended or (time.monotonic() < self._wake_grace_until)
 
+    def is_in_wintun_recovery(self) -> bool:
+        """Return True while SingboxRunner is inside a recoverable TUN Wintun retry attempt."""
+        with self._state_lock:
+            return bool(self._wintun_recovery_active)
+
+    def _set_wintun_recovery_active(self, active: bool) -> None:
+        with self._state_lock:
+            self._wintun_recovery_active = bool(active)
+
     def _stop_health_monitor(self) -> None:
         ev = self._health_stop_event
         self._health_stop_event = None
@@ -964,16 +974,70 @@ class SingboxRunner:
         # When running non-elevated on Windows with TUN enabled, delegate to ModBoxVPNHelper
         if os.name == "nt" and runtime["tun_enabled"] and not _is_windows_admin():
             if self.is_helper_available():
-                for attempt in range(max_attempts):
-                    if self._stopping_event.is_set():
-                        return False, None, config, "Cancelled during shutdown."
-                    current_tun_name = str(runtime.get("tun_interface_name") or base_tun_name)
-                    if attempt == 0:
-                        self.ctx.emit_log("SYSTEM", "Delegating TUN core launch to ModBoxVPNHelper service...")
-                    h_res = self._helper.start_core(config, tun=True, cleanup_wintun=(attempt > 0))
-                    if not h_res.get("ok"):
-                        last_err = str(h_res.get("error") or "Helper failed to start sing-box.")
-                        if attempt + 1 < max_attempts and _is_wintun_busy_error(last_err):
+                try:
+                    for attempt in range(max_attempts):
+                        self._set_wintun_recovery_active(attempt + 1 < max_attempts)
+                        if self._stopping_event.is_set():
+                            return False, None, config, "Cancelled during shutdown."
+                        current_tun_name = str(runtime.get("tun_interface_name") or base_tun_name)
+                        if attempt == 0:
+                            self.ctx.emit_log("SYSTEM", "Delegating TUN core launch to ModBoxVPNHelper service...")
+                        h_res = self._helper.start_core(config, tun=True, cleanup_wintun=(attempt > 0))
+                        if not h_res.get("ok"):
+                            last_err = str(h_res.get("error") or "Helper failed to start sing-box.")
+                            if attempt + 1 < max_attempts and _is_wintun_busy_error(last_err):
+                                next_tun_name = _rotate_tun_interface_name(base_tun_name, attempt + 1)
+                                self.ctx.emit_log(
+                                    "SYSTEM",
+                                    f"Wintun adapter '{current_tun_name}' is busy/ghosted ({last_err}); "
+                                    f"cleaning orphaned sing-box processes and rotating TUN interface to '{next_tun_name}' "
+                                    f"(attempt {attempt + 2}/{max_attempts})...",
+                                )
+                                self._cleanup_orphaned_singbox_processes()
+                                if self._stopping_event.wait(0.8):
+                                    return False, None, config, "Cancelled during shutdown."
+                                _apply_tun_interface_name(config, runtime, next_tun_name)
+                                self._last_config = config
+                                continue
+                            return False, None, config, last_err
+
+                        h_proc = _HelperProcAdapter(int(h_res.get("pid") or 0), self._helper)
+                        ready = self._wait_until_ready(h_proc, clash_port, clash_secret, timeout=ready_timeout)
+                        if ready and not self._stopping_event.is_set():
+                            if engine.get("bypass_lan", True):
+                                # Helper runs as LocalSystem and handles mDNS route pinning directly;
+                                # skip local netsh calls when non-admin to avoid spurious permission errors.
+                                if _is_windows_admin():
+                                    self._apply_windows_mdns_routes(runtime["tun_interface_name"])
+                                self._write_session_marker(True, runtime["tun_interface_name"], self._mdns_routes)
+                            else:
+                                self._write_session_marker(True, runtime["tun_interface_name"])
+                            probe_ok, probe_err = self._verify_tunnel_connectivity(h_proc, mixed_port, timeout=6.0)
+                            if not probe_ok or self._stopping_event.is_set():
+                                self._helper.stop_core()
+                                self._cleanup_windows_mdns_routes()
+                                return (
+                                    False,
+                                    None,
+                                    config,
+                                    "Cancelled during shutdown." if self._stopping_event.is_set() else probe_err,
+                                )
+                            self._helper_managed = True
+                            return True, h_proc, config, ""
+
+                        if self._stopping_event.is_set():
+                            self._helper.stop_core()
+                            return False, None, config, "Cancelled during shutdown."
+
+                        h_status = self._helper.status()
+                        self._helper.stop_core()
+                        h_logs = [str(x) for x in (h_status.get("recent_logs") or []) if x]
+                        h_last_err = str(h_status.get("last_error") or "").strip()
+                        if not h_last_err and h_logs:
+                            h_last_err = self._extract_startup_error(h_logs, h_status.get("last_exit_code"))
+                        last_err = h_last_err or "Helper-managed sing-box did not become ready in time."
+                        exited_early = bool(h_status.get("ok")) and (not bool(h_status.get("running")))
+                        if attempt + 1 < max_attempts and (_is_wintun_busy_error(last_err, h_logs) or exited_early):
                             next_tun_name = _rotate_tun_interface_name(base_tun_name, attempt + 1)
                             self.ctx.emit_log(
                                 "SYSTEM",
@@ -988,59 +1052,9 @@ class SingboxRunner:
                             self._last_config = config
                             continue
                         return False, None, config, last_err
-
-                    h_proc = _HelperProcAdapter(int(h_res.get("pid") or 0), self._helper)
-                    ready = self._wait_until_ready(h_proc, clash_port, clash_secret, timeout=ready_timeout)
-                    if ready and not self._stopping_event.is_set():
-                        if engine.get("bypass_lan", True):
-                            # Helper runs as LocalSystem and handles mDNS route pinning directly;
-                            # skip local netsh calls when non-admin to avoid spurious permission errors.
-                            if _is_windows_admin():
-                                self._apply_windows_mdns_routes(runtime["tun_interface_name"])
-                            self._write_session_marker(True, runtime["tun_interface_name"], self._mdns_routes)
-                        else:
-                            self._write_session_marker(True, runtime["tun_interface_name"])
-                        probe_ok, probe_err = self._verify_tunnel_connectivity(h_proc, mixed_port, timeout=6.0)
-                        if not probe_ok or self._stopping_event.is_set():
-                            self._helper.stop_core()
-                            self._cleanup_windows_mdns_routes()
-                            return (
-                                False,
-                                None,
-                                config,
-                                "Cancelled during shutdown." if self._stopping_event.is_set() else probe_err,
-                            )
-                        self._helper_managed = True
-                        return True, h_proc, config, ""
-
-                    if self._stopping_event.is_set():
-                        self._helper.stop_core()
-                        return False, None, config, "Cancelled during shutdown."
-
-                    h_status = self._helper.status()
-                    self._helper.stop_core()
-                    h_logs = [str(x) for x in (h_status.get("recent_logs") or []) if x]
-                    h_last_err = str(h_status.get("last_error") or "").strip()
-                    if not h_last_err and h_logs:
-                        h_last_err = self._extract_startup_error(h_logs, h_status.get("last_exit_code"))
-                    last_err = h_last_err or "Helper-managed sing-box did not become ready in time."
-                    exited_early = bool(h_status.get("ok")) and (not bool(h_status.get("running")))
-                    if attempt + 1 < max_attempts and (_is_wintun_busy_error(last_err, h_logs) or exited_early):
-                        next_tun_name = _rotate_tun_interface_name(base_tun_name, attempt + 1)
-                        self.ctx.emit_log(
-                            "SYSTEM",
-                            f"Wintun adapter '{current_tun_name}' is busy/ghosted ({last_err}); "
-                            f"cleaning orphaned sing-box processes and rotating TUN interface to '{next_tun_name}' "
-                            f"(attempt {attempt + 2}/{max_attempts})...",
-                        )
-                        self._cleanup_orphaned_singbox_processes()
-                        if self._stopping_event.wait(0.8):
-                            return False, None, config, "Cancelled during shutdown."
-                        _apply_tun_interface_name(config, runtime, next_tun_name)
-                        self._last_config = config
-                        continue
-                    return False, None, config, last_err
-                return False, None, config, last_err or "Helper-managed sing-box did not become ready in time."
+                    return False, None, config, last_err or "Helper-managed sing-box did not become ready in time."
+                finally:
+                    self._set_wintun_recovery_active(False)
             return (
                 False,
                 None,
@@ -1049,74 +1063,78 @@ class SingboxRunner:
                 "Relaunch as Administrator or disable TUN to use System Proxy mode.",
             )
 
-        for attempt in range(max_attempts):
-            if self._stopping_event.is_set():
-                return False, None, config, "Cancelled during shutdown."
-            startup_lines: list[str] = []
-            startup_lock = threading.Lock()
-            try:
-                proc = self._spawn_core(core, payload)
-            except Exception as exc:
-                last_err = f"Failed to launch sing-box: {exc}"
-                if not self._stopping_event.is_set():
-                    self.ctx.emit_log("ERROR", last_err)
-                break
-
-            reader = threading.Thread(
-                target=self._read_output,
-                args=(proc, startup_lines, startup_lock),
-                daemon=True,
-                name="singbox-logs",
-            )
-            reader.start()
-
-            ready = self._wait_until_ready(
-                proc,
-                clash_port,
-                clash_secret,
-                timeout=ready_timeout,
-                startup_lines=startup_lines,
-                startup_lock=startup_lock,
-            )
-            if ready:
+        try:
+            for attempt in range(max_attempts):
+                self._set_wintun_recovery_active(bool(runtime["tun_enabled"]) and (attempt + 1 < max_attempts))
                 if self._stopping_event.is_set():
-                    _graceful_stop_process(proc, timeout=3.0)
-                    reader.join(timeout=0.5)
                     return False, None, config, "Cancelled during shutdown."
-                started_proc = proc
-                self._reader_thread = reader
-                break
+                startup_lines: list[str] = []
+                startup_lock = threading.Lock()
+                try:
+                    proc = self._spawn_core(core, payload)
+                except Exception as exc:
+                    last_err = f"Failed to launch sing-box: {exc}"
+                    if not self._stopping_event.is_set():
+                        self.ctx.emit_log("ERROR", last_err)
+                    break
 
-            rc = proc.poll()
-            if rc is None:
-                _graceful_stop_process(proc, timeout=3.0)
-                rc = proc.poll()
-            reader.join(timeout=0.5)
-            if self._stopping_event.is_set():
-                return False, None, config, "Cancelled during shutdown."
-            with startup_lock:
-                lines_copy = list(startup_lines)
-            last_err = self._extract_startup_error(lines_copy, rc)
-
-            wintun_busy = runtime["tun_enabled"] and _is_wintun_busy_error(last_err, lines_copy)
-            if attempt + 1 < max_attempts and wintun_busy:
-                current_tun_name = str(runtime.get("tun_interface_name") or base_tun_name)
-                next_tun_name = _rotate_tun_interface_name(base_tun_name, attempt + 1)
-                self.ctx.emit_log(
-                    "SYSTEM",
-                    f"Wintun adapter '{current_tun_name}' is busy/ghosted ({last_err}); "
-                    f"cleaning orphaned sing-box processes and rotating TUN interface to '{next_tun_name}' "
-                    f"(attempt {attempt + 2}/{max_attempts})...",
+                reader = threading.Thread(
+                    target=self._read_output,
+                    args=(proc, startup_lines, startup_lock),
+                    daemon=True,
+                    name="singbox-logs",
                 )
-                self._cleanup_orphaned_singbox_processes()
-                self._cleanup_ghost_wintun_adapters([current_tun_name])
-                if self._stopping_event.wait(0.8):
+                reader.start()
+
+                ready = self._wait_until_ready(
+                    proc,
+                    clash_port,
+                    clash_secret,
+                    timeout=ready_timeout,
+                    startup_lines=startup_lines,
+                    startup_lock=startup_lock,
+                )
+                if ready:
+                    if self._stopping_event.is_set():
+                        _graceful_stop_process(proc, timeout=3.0)
+                        reader.join(timeout=0.5)
+                        return False, None, config, "Cancelled during shutdown."
+                    started_proc = proc
+                    self._reader_thread = reader
+                    break
+
+                rc = proc.poll()
+                if rc is None:
+                    _graceful_stop_process(proc, timeout=3.0)
+                    rc = proc.poll()
+                reader.join(timeout=0.5)
+                if self._stopping_event.is_set():
                     return False, None, config, "Cancelled during shutdown."
-                _apply_tun_interface_name(config, runtime, next_tun_name)
-                self._last_config = config
-                payload = json.dumps(config).encode("utf-8")
-                continue
-            break
+                with startup_lock:
+                    lines_copy = list(startup_lines)
+                last_err = self._extract_startup_error(lines_copy, rc)
+
+                wintun_busy = runtime["tun_enabled"] and _is_wintun_busy_error(last_err, lines_copy)
+                if attempt + 1 < max_attempts and wintun_busy:
+                    current_tun_name = str(runtime.get("tun_interface_name") or base_tun_name)
+                    next_tun_name = _rotate_tun_interface_name(base_tun_name, attempt + 1)
+                    self.ctx.emit_log(
+                        "SYSTEM",
+                        f"Wintun adapter '{current_tun_name}' is busy/ghosted ({last_err}); "
+                        f"cleaning orphaned sing-box processes and rotating TUN interface to '{next_tun_name}' "
+                        f"(attempt {attempt + 2}/{max_attempts})...",
+                    )
+                    self._cleanup_orphaned_singbox_processes()
+                    self._cleanup_ghost_wintun_adapters([current_tun_name])
+                    if self._stopping_event.wait(0.8):
+                        return False, None, config, "Cancelled during shutdown."
+                    _apply_tun_interface_name(config, runtime, next_tun_name)
+                    self._last_config = config
+                    payload = json.dumps(config).encode("utf-8")
+                    continue
+                break
+        finally:
+            self._set_wintun_recovery_active(False)
 
         if started_proc is None:
             return False, None, config, last_err or "Failed to start sing-box."
