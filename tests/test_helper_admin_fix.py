@@ -789,11 +789,11 @@ def test_ui_i18n_installer_and_version_contracts() -> None:
     assert "Exec('sc.exe', 'delete ModBoxVPNHelper'" in iss_txt
     assert iss_txt.index("Exec('sc.exe', 'stop ModBoxVPNHelper'") < iss_txt.index("Exec('sc.exe', 'delete ModBoxVPNHelper'")
 
-    # Android versionCode 23 / versionName 1.3.17
+    # Android versionCode 24 / versionName 1.3.18
     if ANDROID_GRADLE.exists():
         gradle_txt = ANDROID_GRADLE.read_text(encoding="utf-8")
-        assert "versionCode = 23" in gradle_txt
-        assert 'versionName = "1.3.17"' in gradle_txt
+        assert "versionCode = 24" in gradle_txt
+        assert 'versionName = "1.3.18"' in gradle_txt
 
 
 # ---------------------------------------------------------------------------
