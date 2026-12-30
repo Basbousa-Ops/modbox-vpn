@@ -733,9 +733,9 @@ def test_ui_i18n_installer_and_version_contracts() -> None:
     iss_txt = (ROOT / "installer" / "modbox_setup.iss").read_text(encoding="utf-8")
 
     # Version bumps across UI & installer
-    assert 'APP_VERSION = "1.3.17"' in app_js
-    assert "v1.3.17" in index_html
-    assert '#define MyAppVersion "1.3.17"' in iss_txt
+    assert 'APP_VERSION = "1.3.18"' in app_js
+    assert "v1.3.18" in index_html
+    assert '#define MyAppVersion "1.3.18"' in iss_txt
 
     # UI helper privilege state & dynamic syncing
     for snippet in (
